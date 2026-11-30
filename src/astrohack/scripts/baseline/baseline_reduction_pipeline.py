@@ -500,46 +500,65 @@ def make_single_antenna_phase_over_time(
     import matplotlib.ticker as ticker
 
     def forward(x_val):
-        return np.interp(x_val, plt_times, scan_list)
+        return np.interp(
+            x_val, plt_times[finite_selection], scan_list[finite_selection]
+        )
 
     def inverse(x_val):
-        return np.interp(x_val, scan_list, plt_times)
+        return np.interp(
+            x_val, scan_list[finite_selection], plt_times[finite_selection]
+        )
 
+    invalid_times = np.all(~np.isfinite(plt_times))
     corr_styles = ["+", "x"]
-    fig, ax = create_figure_and_axes(None, [1, 1])
-    for i_corr, corr in enumerate(corr_axis):
-        legend = f"{corr}"
-        ax.plot(
-            plt_times,
-            raw_phases[:, :, i_corr],
-            f"r{corr_styles[i_corr]}",
-            label=f"DATA, {legend}",
+    n_spw = raw_phases.shape[1]
+    fig_size = (7, n_spw * 5)
+    finite_selection = np.isfinite(plt_times)
+    fig, axes = create_figure_and_axes(fig_size, [n_spw, 1])
+    for i_spw in range(n_spw):
+        ax = axes[i_spw]
+        spw_invalid = invalid_times or np.all(~np.isfinite(corr_phases[:, i_spw, :]))
+        for i_corr, corr in enumerate(corr_axis):
+            legend = f"{corr}"
+            if spw_invalid:
+                ax.plot(0, 0, label=f"No DATA for {legend}", alpha=0)
+            else:
+                ax.plot(
+                    plt_times[finite_selection],
+                    raw_phases[finite_selection, i_spw, i_corr],
+                    f"r{corr_styles[i_corr]}",
+                    label=f"DATA, {legend}",
+                )
+                ax.plot(
+                    plt_times[finite_selection],
+                    corr_phases[finite_selection, i_spw, i_corr],
+                    f"b{corr_styles[i_corr]}",
+                    label=f"CORRECTED, {legend}",
+                )
+        raw_rms = data_statistics(raw_phases[:, i_spw, :])["rms"]
+        corr_rms = data_statistics(corr_phases[:, i_spw, :])["rms"]
+        ax.legend(fontsize=5)
+        ax.set_xlabel("Time since observation start [hour]")
+        ax.set_ylabel("Phase [deg]")
+        ax.set_ylim([-180, 180])
+        if not spw_invalid:
+            secax = ax.secondary_xaxis("top", functions=(forward, inverse))
+            secax.set_xlabel("Scan number")
+            scan_step = int(round(scan_list[-1] / 20))
+            secax.xaxis.set_major_locator(ticker.MultipleLocator(scan_step))
+            secax.tick_params(axis="x", rotation=90)
+
+        if corr_rms < 0.3 * raw_rms:
+            status = "Greatly improved!"
+        elif corr_rms < 0.8 * raw_rms:
+            status = "Improved!"
+        else:
+            status = "Not improved..."
+        ax.set_title(
+            f"SPW: {i_spw}, data RMS: {raw_rms:.2f} [deg], corrected RMS: {corr_rms:.2f} [deg] ({status})"
         )
-        ax.plot(
-            plt_times,
-            corr_phases[:, :, i_corr],
-            f"b{corr_styles[i_corr]}",
-            label=f"CORRECTED, {legend}",
-        )
-    raw_rms = data_statistics(raw_phases)["rms"]
-    corr_rms = data_statistics(corr_phases)["rms"]
-    ax.legend()
-    ax.set_xlabel("Time since observation start [hour]")
-    ax.set_ylabel("Phase [deg]")
-    ax.set_ylim([-180, 180])
-    secax = ax.secondary_xaxis("top", functions=(forward, inverse))
-    secax.set_xlabel("Scan number")
-    secax.xaxis.set_major_locator(ticker.MultipleLocator(5))
-    if corr_rms < 0.3 * raw_rms:
-        status = "Greatly improved!"
-    elif corr_rms < 0.8 * raw_rms:
-        status = "Improved!"
-    else:
-        status = "Not improved..."
-    ax.set_title(
-        f"data RMS: {raw_rms:.2f} [deg], corrected RMS: {corr_rms:.2f} [deg] ({status})"
-    )
-    filter_duplicates_in_legend(ax)
+        filter_duplicates_in_legend(ax)
+
     close_figure(
         fig,
         f"Phases before and after antenna position corrections for {ant_name}&{refant_name}",
@@ -549,6 +568,25 @@ def make_single_antenna_phase_over_time(
         True,
     )
     return
+
+
+def get_refant(param_dict: dict):
+    from xradio._utils._casacore.backend import tables
+
+    phase_cal_table = param_dict["phase_caltable"]
+
+    caltable = tables.table(phase_cal_table)
+    refant_ids = caltable.getcol("ANTENNA2")
+    caltable.close()
+
+    ant_table = tables.table(phase_cal_table + "/ANTENNA")
+    ant_names = ant_table.getcol("NAME")
+    ant_table.close()
+
+    refants, counts = np.unique(refant_ids, return_counts=True)
+    actual_refant_id = refants[np.argmax(counts)]
+    actual_refant_name = ant_names[actual_refant_id]
+    return actual_refant_id, actual_refant_name
 
 
 def make_all_antenna_phases_plot(
@@ -592,8 +630,8 @@ def make_all_antenna_phases_plot(
     n_corrs = corr_axis.shape[0]
 
     first_time = np.min(np.unique(vis_time))
+    refant_id, refant_name = get_refant(param_dict)
 
-    refant_id = ms_ant_names.index(param_dict["refant"])
     for ant_name in ant_names:
         if ant_name == param_dict["refant"]:
             continue
@@ -641,7 +679,7 @@ def make_all_antenna_phases_plot(
 
         make_single_antenna_phase_over_time(
             param_dict["exports_name"],
-            param_dict["refant"],
+            refant_name,
             ant_name,
             corr_axis,
             scan_list,

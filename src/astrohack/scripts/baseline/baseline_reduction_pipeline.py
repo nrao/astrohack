@@ -183,9 +183,10 @@ def fetch_ms_data(param_dict):
 
 
 def choose_fringefit_calibrator(field_names: list):
-    # In this list the order is import, i.e. the first in the list is the most desirable calibrator
-    # and the last the least, etc.
-    # This list was provided by VLA operations.
+    # In this list the order is importance, i.e. the first in the list is the most desirable calibrator
+    # and the last the least, etc. Desirability is based on Intensity and Stability and how commonly source
+    # appear in pointing scripts.
+    # This list was provided by Pedro Beaklini from VLA operations.
     ranked_calibrators = [
         "0319+415",
         "1229+020",

@@ -203,7 +203,7 @@ class TestBaseMds:
         ant_key_list = []
         # Test adding datasets
         for ant_key, ant_xdt in base_mds.items():
-            xds = ant_xdt.ds
+            xds = ant_xdt.dataset
             new_mds.add_node(xds, [ant_key])
             ant_key_list.append(ant_key)
             data_path = pathlib.Path(f"{self.output_file_name}/{ant_key}")

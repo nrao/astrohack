@@ -86,6 +86,7 @@ def close_figure(
     dpi: int,
     display: bool,
     tight_layout: bool = True,
+    debug_artists: bool = False,
 ):
     """
     Set title, save to disk and optionally close the figure
@@ -96,7 +97,24 @@ def close_figure(
         dpi: dots per inch (resolution)
         display: Keep the plotting window open?
         tight_layout: Plots in the figure are tightly packed?
+        debug_artists: Debug non-finite values in artists?
     """
+    if debug_artists:
+        for i_ax, ax in enumerate(figure.axes):
+            # Check child axes (like secondary_xaxis/yaxis) as well
+            targets = [ax] + getattr(ax, "child_axes", [])
+            for sub_a in targets:
+                print(
+                    f"Axis {i_ax} ({sub_a.get_label()}): xlim={sub_a.get_xlim()}, ylim={sub_a.get_ylim()}, dataLim={sub_a.dataLim.extents}"
+                )
+                for artist in sub_a.get_children():
+                    if hasattr(artist, "get_xydata"):
+                        xy = artist.get_xydata()
+                        if len(xy) > 0 and not np.all(np.isfinite(xy)):
+                            print(
+                                f"  -> Non-finite data in artist: {artist} (label='{artist.get_label()}')"
+                            )
+
     grid_spec = figure.axes[0].get_gridspec()
     nrows = grid_spec.nrows
     if nrows > 4 and tight_layout:

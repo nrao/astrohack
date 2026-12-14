@@ -7,6 +7,7 @@ import xarray as xr
 from astropy.coordinates import CIRS, AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 from scipy import optimize as opt
+import zarr
 
 from astrohack.io.position_mds import AstrohackPositionFile
 from astrohack.utils.algorithms import least_squares, phase_wrapping
@@ -17,7 +18,6 @@ from astrohack.utils.text import (
     get_data_name,
     param_to_list,
 )
-
 
 def locit_separated_chunk(locit_parms: dict, output_mds: AstrohackPositionFile):
     """
@@ -33,6 +33,9 @@ def locit_separated_chunk(locit_parms: dict, output_mds: AstrohackPositionFile):
     field_id, time, delays, scans, freq = _get_data_from_locit_xds(
         input_xdt, locit_parms["polarization"]
     )
+    locit_name = locit_parms["locit_name"]
+    ant_key = locit_parms["this_ant"]
+
     _locit_common_flow(
         field_id,
         time,
@@ -40,9 +43,9 @@ def locit_separated_chunk(locit_parms: dict, output_mds: AstrohackPositionFile):
         scans,
         freq,
         locit_parms,
-        input_xdt.parent.attrs["antenna_info"],
-        input_xdt.parent.parent.attrs["source_dict"],
-        locit_parms["this_ant"],
+        zarr.open_group(f"{locit_name}/{ant_key}").attrs["antenna_info"],
+        output_mds.root.attrs["source_dict"],
+        ant_key,
         locit_parms["this_ddi"],
         output_mds,
     )
@@ -89,7 +92,7 @@ def locit_combined_chunk(locit_parms: dict, output_mds: AstrohackPositionFile):
         freq_list,
         locit_parms,
         ant_xdt.attrs["antenna_info"],
-        ant_xdt.parent.attrs["source_dict"],
+        output_mds.root.attrs["source_dict"],
         locit_parms["this_ant"],
         None,
         output_mds,
@@ -137,7 +140,7 @@ def locit_difference_chunk(locit_parms: dict, output_mds: AstrohackPositionFile)
             freq,
             locit_parms,
             ant_xdt.attrs["antenna_info"],
-            ant_xdt.parent.attrs["source_dict"],
+            output_mds.root.attrs["source_dict"],
             locit_parms["this_ant"],
             None,
             output_mds,

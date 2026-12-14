@@ -154,7 +154,7 @@ def _sub_graph_execution_for_plots(
         for lvl1_item in lvl1_white_list:
             if lvl1_item in looping_dict:
                 this_param_dict = copy.deepcopy(param_dict)
-                _add_exec_data_to_param_dict(looping_dict[lvl1_item], this_param_dict)
+                _add_exec_data_to_param_dict(looping_dict[lvl1_item], this_param_dict, None)
                 this_param_dict[f"this_{lvl1_key_prefix}"] = lvl1_item
                 result_list.append(chunk_function(this_param_dict))
             else:
@@ -170,7 +170,7 @@ def _sub_graph_execution_for_plots(
                     if lvl2_item in looping_dict[lvl1_item]:
                         this_param_dict = copy.deepcopy(param_dict)
                         _add_exec_data_to_param_dict(
-                            looping_dict[lvl1_item][lvl2_item], this_param_dict
+                            looping_dict[lvl1_item][lvl2_item], this_param_dict, None
                         )
                         this_param_dict[f"this_{lvl1_key_prefix}"] = lvl1_item
                         this_param_dict[f"this_{lvl2_key_prefix}"] = lvl2_item

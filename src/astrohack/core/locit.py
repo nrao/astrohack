@@ -4,10 +4,10 @@ import astropy.units as u
 import numpy as np
 import toolviper.utils.logger as logger
 import xarray as xr
+import zarr
 from astropy.coordinates import CIRS, AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 from scipy import optimize as opt
-import zarr
 
 from astrohack.io.position_mds import AstrohackPositionFile
 from astrohack.utils.algorithms import least_squares, phase_wrapping
@@ -18,6 +18,7 @@ from astrohack.utils.text import (
     get_data_name,
     param_to_list,
 )
+
 
 def locit_separated_chunk(locit_parms: dict, output_mds: AstrohackPositionFile):
     """

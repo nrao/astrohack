@@ -47,7 +47,7 @@ def _construct_general_graph_recursively(
     output_mds,
     parallel,
     genealogy=None,
-    depth = 0,
+    depth=0,
 ):
     if genealogy is None:
         genealogy = []
@@ -79,7 +79,7 @@ def _construct_general_graph_recursively(
                     output_mds=output_mds,
                     parallel=parallel,
                     genealogy=[*genealogy[:depth], item],
-                    depth = depth+1
+                    depth=depth + 1,
                 )
 
             else:

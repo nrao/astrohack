@@ -109,6 +109,7 @@ def grid_beam(
         if grid_interpolation_mode in scipy_interp:
             beam_grid[holog_map_index, ...] = _scipy_gridding(
                 vis_avg,
+                weight_sum,
                 lm_freq_scaled,
                 l_grid,
                 m_grid,
@@ -193,11 +194,14 @@ def _create_beam_grid(grid_size, sky_cell_size, n_chan, n_pol, n_map):
     return l_axis, m_axis, l_grid, m_grid, beam_grid
 
 
-def _scipy_gridding(vis, lm, l_grid, m_grid, grid_interpolation_mode, avg_chan, label):
+def _scipy_gridding(
+    vis, weight, lm, l_grid, m_grid, grid_interpolation_mode, avg_chan, label
+):
     """
-    Grid the visibility data using scipy gridding algorithms.
+    Grid the visibility data using scipy gridding algorithms. Samples without weight are left out.
     Args:
         vis: Visibilities
+        weight: Weights
         lm: Visibilities sky coordinates
         l_grid: 2D mesh of the L axis
         m_grid: 2D mesh of the M axis
@@ -219,22 +223,25 @@ def _scipy_gridding(vis, lm, l_grid, m_grid, grid_interpolation_mode, avg_chan, 
         )
     # Unavoidable for loop because lm change over frequency.
     for i_chan in range(n_chan):
-        # Average scaled beams.
-        gridded_chan = np.moveaxis(
-            griddata(
-                lm[:, :, i_chan],
-                vis[:, i_chan, :],
-                (l_grid, m_grid),
-                method=grid_interpolation_mode,
-                fill_value=0.0,
-            ),
-            2,
-            0,
-        )
-        if avg_chan:
-            beam_grid[0, :, :, :] += gridded_chan
-        else:
-            beam_grid[i_chan, :, :, :] = gridded_chan
+        has_weight = weight[:, i_chan, :] > 0
+        # Correlations with the same samples are gridded together
+        for used in np.unique(has_weight, axis=1).T:
+            if not np.any(used):
+                continue
+            pols = np.flatnonzero(np.all(has_weight == used[:, None], axis=0))
+            gridded_chan = np.moveaxis(
+                griddata(
+                    lm[used, :, i_chan],
+                    vis[used, i_chan][:, pols],
+                    (l_grid, m_grid),
+                    method=grid_interpolation_mode,
+                    fill_value=0.0,
+                ),
+                2,
+                0,
+            )
+            # Average scaled beams.
+            beam_grid[0 if avg_chan else i_chan, pols] += gridded_chan
     duration = time.time() - start
     logger.debug(f"{label}: Interpolation gridding took {duration:.3} seconds")
     return beam_grid

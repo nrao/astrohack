@@ -26,7 +26,7 @@ def holog(
     ddi: str | int | list[int] = "all",
     zernike_n_order: int = 4,
     phase_fit_engine: str = "perturbations",
-    phase_fit_control: list[bool] | tuple[bool] = (True, True, True, True, True),
+    phase_fit_control: list[bool] | tuple[bool] = (True, True, True, False, False),
     to_stokes: bool = True,
     overwrite: bool = False,
     parallel: bool = False,
@@ -108,8 +108,12 @@ def holog(
         - [0]: pointing offset;
         - [1]: focus xy offsets;
         - [2]: focus z offset;
-        - [3]: subreflector tilt (off by default except for VLA and VLBA)
+        - [3]: subreflector tilt (only for VLA and VLBA)
         - [4]: cassegrain offset
+
+        The default is to fit the first three. The phase patterns of a subreflector tilt and of a cassegrain offset are \
+        combinations of the patterns of a pointing offset and an xy focus offset. Fitting them as well does not change \
+        the corrected phase, and leaves all four without separate values and errors.
 
     :type phase_fit_control: bool array, optional
 

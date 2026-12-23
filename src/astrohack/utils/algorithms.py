@@ -298,34 +298,46 @@ def least_squares_jit(system, vector):
     return result, variance, residuals, np.sqrt(sigma2)
 
 
-def _least_squares_fit_block(system, vector):
+def solve_normal_equations(matrix, vector, sum_of_squares, n_samples, limit=1e-5):
     """
-    Least squares fitting of a system of linear equations
-    The variances are simplified as the diagonal of the covariances
+    Solve weighted least squares fits from their normal equations.
+
+    Some combinations of parameters hardly change the data, so that the data cannot determine them. They are the
+    eigenvectors of the normal matrix, for parameters scaled to a unit diagonal, whose eigenvalues are below the limit.
+    They are left out, which gives the solution with the smallest parameters. A parameter that takes part in such a
+    combination has no error of its own, its variance is NaN.
+
     Args:
-        system: System matrix to be solved
-        vector: Vector that represents the right hand side of the system
+        matrix: Normal matrices A^T W A, only the upper triangles are used
+        vector: Right hand sides A^T W y
+        sum_of_squares: y^T W y of each fit
+        n_samples: Number of independent samples in each fit
+        limit: Smallest eigenvalue to be used, as a fraction of the largest one
 
     Returns:
-    The solved system and the variances of the system solution
+        The fitted parameters and their variances
     """
-    if len(system.shape) < 2:
-        raise ValueError("System block must have at least 2 dimensions")
-    if system.shape[-2] < system.shape[-1]:
-        raise ValueError(
-            "Systems must have at least the same number of rows as they have of columns"
-        )
-    shape = system.shape
-    results = np.zeros_like(vector)
-    variances = np.zeros_like(vector)
-    if len(shape) > 2:
-        for it0 in range(shape[0]):
-            results[it0], variances[it0] = _least_squares_fit_block(
-                system[it0], vector[it0]
-            )
-    else:
-        results, variances, _ = least_squares(system, vector)
-    return results, variances
+    matrix = np.triu(matrix) + np.swapaxes(np.triu(matrix, 1), -1, -2)
+    scale = 1 / np.sqrt(np.diagonal(matrix, axis1=-2, axis2=-1))
+    eigenvalues, eigenvectors = np.linalg.eigh(
+        matrix * scale[..., :, None] * scale[..., None, :]
+    )
+    used = eigenvalues > limit * eigenvalues[..., -1:]
+
+    inverse_eigenvalues = np.where(used, 1 / np.where(used, eigenvalues, 1), 0)
+    vectors = scale[..., None] * eigenvectors
+    inverse = np.einsum(
+        "...ik,...k,...jk->...ij", vectors, inverse_eigenvalues, vectors
+    )
+    result = np.einsum("...ij,...j->...i", inverse, vector)
+
+    # Weighted sum of the squared residuals, rounding can make it negative when the fit is perfect
+    residuals = np.maximum(sum_of_squares - np.sum(result * vector, axis=-1), 0)
+    dof = n_samples - np.sum(used, axis=-1)
+    sigma2 = residuals / np.where(dof > 0, dof, np.nan)
+    variance = sigma2[..., None] * np.diagonal(inverse, axis1=-2, axis2=-1)
+    left_out = np.sum(eigenvectors**2 * ~used[..., None, :], axis=-1)
+    return result, np.where(left_out < limit, variance, np.nan)
 
 
 def calculate_optimal_grid_parameters(

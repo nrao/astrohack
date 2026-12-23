@@ -698,9 +698,10 @@ def _compute_kernel_correction(kernel, grid_size):
     correction = np.zeros(grid_size)
     ker_val = kernel["kernel"]
     bias = kernel["bias"]
-    m_point = grid_size / 2 + 1
+    # Zero frequency lies at index N // 2, and one cell of the output grid is 1 / N cycles per sky cell
+    m_point = grid_size // 2
 
-    kw_coeff = np.pi / m_point / kernel["oversampling"]
+    kw_coeff = 2 * np.pi / grid_size / kernel["oversampling"]
     for i_kern in range(ker_val.shape[0]):
         if ker_val[i_kern] > 1e-30:
             kx_coeff = kw_coeff * (i_kern - bias)
@@ -743,8 +744,8 @@ def _get_normalized_correction(u_corr, v_corr):
     """
     u_size = u_corr.shape[0]
     v_size = v_corr.shape[0]
-    u_mid = int(np.floor(u_size / 2) + 1)
-    v_mid = int(np.floor(v_size / 2) + 1)
+    u_mid = u_size // 2
+    v_mid = v_size // 2
     norm_coeff = u_corr[u_mid] * v_corr[v_mid]
     norm_corr = np.zeros((u_size, v_size), dtype=types.float64)
     for i_u in range(u_size):

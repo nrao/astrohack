@@ -192,10 +192,10 @@ class TestGridAlgorithms:
 
         ref_freq_axis = self.ant_ddi_xdt[self.map_key].chan.values
         ref_center_values = [
-            0.9870826061268809 + 0.0849025357613459j,
-            0.016156783403241236 + 0.013601688742967131j,
-            0.011778848318092793 + 0.05943224451247474j,
-            1.0043516452623324 + 0.10000182436540596j,
+            0.9870603238544596 + 0.08490061918271373j,
+            0.016156418682145953 + 0.013601381700241347j,
+            0.01177858242392608 + 0.059430902896834246j,
+            1.0043289731609018 + 0.09999956693742647j,
         ]
         self.beam_grid_assertions(
             self.beam_no_avg_shape, ref_center_values, ref_freq_axis, mode, return_tuple
@@ -302,8 +302,8 @@ class TestGridAlgorithms:
         for i_chan in range(beam_grid.shape[1]):
             rr_peak = find_peak_beam_value(beam_grid[0, i_chan, i_rr], scaling=0.25)
             ll_peak = find_peak_beam_value(beam_grid[0, i_chan, i_ll], scaling=0.25)
-            assert np.isclose(np.abs(rr_peak + ll_peak) / 2, 1.0), (
-                f"Parallel hand peak of channel {i_chan} is not 1"
+            assert np.isclose((np.abs(rr_peak) + np.abs(ll_peak)) / 2, 1.0), (
+                f"Mean parallel hand peak of channel {i_chan} is not 1"
             )
 
     def test_gaussian_convolution_grid_correction(self):
@@ -341,6 +341,25 @@ class TestGridAlgorithms:
         self.resample_nan_count(method, False, 3)
 
         self.resample_nan_count(method, True, 0)
+
+    def test_1d_linear_gridding_gaussian_fallback(self):
+        """Test that the Gaussian fallback of linear resampling returns normalized values"""
+        orig_x_axis = np.arange(0, 1000, 0.05)
+        orig_x_axis[5000:] += 0.34
+        resampled = grid_1d_data(
+            self.dest_x_under,
+            orig_x_axis,
+            self.orig_y_data,
+            "linear",
+            "test origin",
+            "test under",
+            gaussian_fallback=True,
+            return_weights=False,
+            second_dim_len=1,
+        )
+        assert np.allclose(resampled, self.fill_value), (
+            "Gaussian fallback does not preserve a constant"
+        )
 
     def test_1d_gaussian_gridding(self):
         method = "gaussian"

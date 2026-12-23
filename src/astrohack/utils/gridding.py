@@ -286,7 +286,8 @@ def _normalize_beam(beam_grid, n_chan, pol_axis, datalabel):
                 logger.error(f"{datalabel}: Has gridding problems!")
                 raise ValueError(f"{datalabel}: Has gridding problems!")
 
-            normalization = np.abs(0.5 * (p1_peak + p2_peak))
+            # Mean of the amplitudes: the complex mean is too small when the hands differ in phase
+            normalization = 0.5 * (np.abs(p1_peak) + np.abs(p2_peak))
 
             if normalization == 0:
                 logger.warning("Peak of zero found! Setting normalization to unity.")
@@ -389,6 +390,8 @@ def grid_1d_data(
                 new_y_data, weights = _gaussian_convolution_1d_jit(
                     dest_ax, orig_ax, dest_delta, y_data
                 )
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    new_y_data /= weights[np.newaxis, :, np.newaxis]
             else:
                 logger.warning("Fallback to gaussian convolution is off.")
         else:

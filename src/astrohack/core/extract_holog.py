@@ -431,9 +431,9 @@ def _apply_boresight_calibration(
     """Divide the visibilities of each mapping baseline by its complex gain on the boresight (REFERENCE) dwells.
 
     The gain of a dwell is the weighted mean of the unflagged parallel hands over its channels and integrations, in the
-    orientation of the mapping antenna. It is interpolated in time, amplitude and unwrapped phase, to every
-    integration of the baseline, and applied to all polarizations. Each baseline is calibrated on its own dwells
-    before the baselines are averaged, since the drift differs between reference antennas.
+    orientation of the mapping antenna and with the phase of the first hand. It is interpolated in time, amplitude and
+    unwrapped phase, to every integration of the baseline, and applied to all polarizations. Each baseline is
+    calibrated on its own dwells before the baselines are averaged, since the drift differs between reference antennas.
 
     Args:
         table_obj: Open measurement set table
@@ -472,11 +472,12 @@ def _apply_boresight_calibration(
     dwell_time = ctb.getcol("TIME")
     dwell_state = ctb.getcol("STATE_ID")
     ctb.close()
-    row_numerator = np.sum(dwell_weight * dwell_vis, axis=(1, 2))
+    row_numerator = np.sum(dwell_weight * dwell_vis, axis=1)
     row_denominator = np.sum(dwell_weight, axis=(1, 2))
 
     for ant_id, refant_ids in zip(map_ant_tuple, ref_ant_per_map_ant_tuple):
         phase_ranges = []
+        hand_phases = []
         for refant_id in refant_ids:
             dwell_rows = np.flatnonzero(
                 ((dwell_ant1 == ant_id) & (dwell_ant2 == refant_id))
@@ -488,16 +489,22 @@ def _apply_boresight_calibration(
             if dwell_rows.size == 0 or not np.any(map_rows):
                 continue
             dwell_rows = dwell_rows[np.argsort(dwell_time[dwell_rows], kind="stable")]
-            numerator = np.where(
-                dwell_ant2[dwell_rows] == ant_id,
+            hands = np.where(
+                dwell_ant2[dwell_rows, None] == ant_id,
                 np.conj(row_numerator[dwell_rows]),
                 row_numerator[dwell_rows],
             )
-            boundaries = np.r_[
-                0,
-                np.flatnonzero(np.diff(dwell_state[dwell_rows]) != 0) + 1,
-                dwell_rows.size,
-            ]
+            # The mean of two hands that differ in phase is too small, so they are aligned to the first one
+            hand_phase = np.angle(np.sum(hands * np.conj(hands[:, :1]), axis=0))
+            numerator = np.sum(hands * np.exp(-1j * hand_phase), axis=1)
+            # A dwell ends where STATE_ID changes or the antenna maps, as all dwells can have the same STATE_ID
+            n_mapped = np.searchsorted(
+                np.sort(time_vis_row[map_rows]), dwell_time[dwell_rows]
+            )
+            is_new_dwell = (np.diff(dwell_state[dwell_rows]) != 0) | (
+                np.diff(n_mapped) != 0
+            )
+            boundaries = np.r_[0, np.flatnonzero(is_new_dwell) + 1, dwell_rows.size]
             times, gains = [], []
             for start, stop in zip(boundaries[:-1], boundaries[1:]):
                 denominator = np.sum(row_denominator[dwell_rows[start:stop]])
@@ -513,10 +520,12 @@ def _apply_boresight_calibration(
             row_gain = np.where(ant2[map_rows] == ant_id, np.conj(row_gain), row_gain)
             vis_data[map_rows] /= row_gain[:, None, None]
             phase_ranges.append(np.degrees(np.ptp(phase)))
+            hand_phases.append(np.degrees(np.max(np.abs(hand_phase))))
         if phase_ranges:
             logger.info(
                 f"{create_dataset_label(ant_names[ant_id], ddi_id)}: Boresight calibration of {len(phase_ranges)} "
-                f"baselines, median phase drift {np.median(phase_ranges):.0f} degrees"
+                f"baselines, median phase drift {np.median(phase_ranges):.0f} degrees, parallel hands up to "
+                f"{np.max(hand_phases):.0f} degrees apart"
             )
     return vis_data
 
@@ -641,9 +650,11 @@ def _match_visibilities_to_time_bins(
 
         for refant_id in refant_ids:
             ant_select = np.logical_or(
-                np.logical_and(ant1 == ant_id, ant2 == refant_id),
-                np.logical_and(ant2 == ant_id, ant1 == refant_id),
                 ant_select,
+                np.logical_or(
+                    np.logical_and(ant1 == ant_id, ant2 == refant_id),
+                    np.logical_and(ant2 == ant_id, ant1 == refant_id),
+                ),
             )
 
         ant2_selected = ant2[ant_select]

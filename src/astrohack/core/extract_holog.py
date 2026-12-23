@@ -395,6 +395,7 @@ def process_extract_holog_chunk(
         time_vis,
         used_samples_dict,
         chan_freq,
+        chan_setup["chan_width"],
         pol,
         flagged_mapping_antennas,
         map_key,
@@ -740,6 +741,7 @@ def _create_holog_file(
     time_vis,
     used_samples_dict,
     chan,
+    chan_width,
     pol,
     flagged_mapping_antennas,
     map_key,
@@ -764,6 +766,7 @@ def _create_holog_file(
         pnt_map_dict (dict): pointing table map dictionary
         time_vis (numpy.ndarray): time_vis values
         chan (numpy.ndarray): channel values
+        chan_width (numpy.ndarray): channel widths
         pol (numpy.ndarray): polarization values
         flagged_mapping_antennas (numpy.ndarray): list of mapping antennas that have been flagged.
         map_key(string): holog map id string
@@ -829,6 +832,7 @@ def _create_holog_file(
                 grid_params,
                 xds["DIRECTIONAL_COSINES"].values,
                 chan,
+                chan_width,
                 pnt_xds,
                 valid_data,
                 map_ref_dict,
@@ -1017,15 +1021,15 @@ def _get_az_el_characteristics(pnt_map_xds, valid_data):
     return az_el_info
 
 
-def _get_freq_summary(chan_axis):
-    chan_width = np.abs(chan_axis[1] - chan_axis[0])
+def _get_freq_summary(chan_axis, chan_width):
+    chan_width = np.abs(chan_width)
     rep_freq = chan_axis[chan_axis.shape[0] // 2]
     freq_info = {
-        "channel width": chan_width,
+        "channel width": np.median(chan_width),
         "number of channels": chan_axis.shape[0],
         "frequency range": [
-            chan_axis[0] - chan_width / 2,
-            chan_axis[-1] + chan_width / 2,
+            np.min(chan_axis - chan_width / 2),
+            np.max(chan_axis + chan_width / 2),
         ],
         "rep. frequency": rep_freq,
         "rep. wavelength": clight / rep_freq,
@@ -1039,6 +1043,7 @@ def _create_observation_summary(
     grid_params,
     lm,
     chan_axis,
+    chan_width,
     pnt_map_xds,
     valid_data,
     map_ref_dict,
@@ -1046,7 +1051,7 @@ def _create_observation_summary(
     antenna_info = pnt_map_xds.attrs["antenna_info"]
     antenna_name = antenna_info["name"]
     station = antenna_info["station"]
-    spw_info = _get_freq_summary(chan_axis)
+    spw_info = _get_freq_summary(chan_axis, chan_width)
     obs_info["az el info"] = _get_az_el_characteristics(pnt_map_xds, valid_data)
     obs_info["reference antennas"] = map_ref_dict[antenna_name]
     obs_info["antenna name"] = antenna_name

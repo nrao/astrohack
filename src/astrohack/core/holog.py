@@ -43,6 +43,9 @@ def process_holog_chunk(holog_chunk_params: dict, output_mds: AstrohackImageFile
     if not test_xdt_for_valid_data(ant_ddi_xdt, datalabel=label):
         return
 
+    if not holog_chunk_params["chan_average"]:
+        ant_ddi_xdt = _drop_channels_without_data(ant_ddi_xdt, label)
+
     first_map_key = list(ant_ddi_xdt.keys())[0]
     summary = deepcopy(ant_ddi_xdt[first_map_key].attrs["summary"])
 
@@ -293,28 +296,47 @@ def test_xdt_for_valid_data(ant_ddi_xdt, datalabel):
     """
 
     vis_sum = 0.0 + 0j
-    pnt_l_sum = 0.0
-    pnt_m_sum = 0.0
+    lm_range = np.zeros(2)
     for map_xds in ant_ddi_xdt.values():
         vis_sum += np.nansum(map_xds.VIS)
-        pnt_l_sum += np.nansum(map_xds.DIRECTIONAL_COSINES[0, :])
-        pnt_m_sum += np.nansum(map_xds.DIRECTIONAL_COSINES[1, :])
+        lm = map_xds.DIRECTIONAL_COSINES.values
+        lm_range = np.maximum(lm_range, np.nanmax(lm, axis=0) - np.nanmin(lm, axis=0))
 
     proceed = True
     if vis_sum == 0j:
         proceed = False
         logger.error(f"No valid visibilities for {datalabel}, skipping it")
-    if pnt_l_sum == 0 or pnt_m_sum == 0:
+    fixed = [axis for axis, axis_range in zip("lm", lm_range) if axis_range == 0]
+    if fixed:
         proceed = False
-        if pnt_l_sum == 0:
-            direction_error = "l direction"
-        elif pnt_m_sum == 0:
-            direction_error = "m direction"
-        else:
-            direction_error = "l and m directions"
-        logger.error(f"{datalabel} has not moved in the {direction_error}, skipping it")
+        logger.error(
+            f"{datalabel} has not moved in the {' and '.join(fixed)} direction, skipping it"
+        )
 
     return proceed
+
+
+def _drop_channels_without_data(ant_ddi_xdt, label):
+    """
+    Leave out the channels that have no weight in one of the maps or correlations, because their beam is empty.
+    Args:
+        ant_ddi_xdt: Antenna DDI XDTree
+        label: Data label for messages
+
+    Returns:
+        The XDTree with the other channels
+    """
+    has_data = np.all(
+        [np.any(map_xds.WEIGHT.values > 0, axis=0) for map_xds in ant_ddi_xdt.values()],
+        axis=(0, 2),
+    )
+    if not np.any(has_data):
+        raise ValueError(f"{label}: No channel has data in all maps and correlations")
+    if not np.all(has_data):
+        logger.warning(
+            f"{label}: Leaving out {np.sum(~has_data)} of {has_data.size} channels, they have no data"
+        )
+    return ant_ddi_xdt.isel(chan=np.flatnonzero(has_data))
 
 
 def _crop_and_split_aperture(aperture_grid, u_axis, v_axis, telescope, scaling=1.5):

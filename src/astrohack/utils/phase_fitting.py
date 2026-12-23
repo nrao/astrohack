@@ -1054,7 +1054,6 @@ def _clic_full_phase_fitting(
     if npar == 7:
         best_fit[7] = np.sin(2 * astangle) * best_fit[6]
         best_fit[6] = np.cos(2 * astangle) * best_fit[6]
-    print(best_fit)
     return best_fit, phase_model
 
 

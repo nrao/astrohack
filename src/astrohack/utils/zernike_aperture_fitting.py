@@ -882,7 +882,8 @@ def fit_zernike_coefficients(
 
     Returns:
         The Zernike coefficients, the model derived from these coefficients, the RMS of the fit and the labeling for
-        the zernike coeficients.
+        the zernike coeficients. The first three are in the units of the aperture, so the ratios between the
+        correlations are kept.
     """
     # Creating a unitary radius grid
     aperture_radius = telescope.diameter / 2
@@ -932,7 +933,9 @@ def fit_zernike_coefficients(
                 zernike_model[
                     itime, ichan, ipol, uv_idx_grid[:, 0], uv_idx_grid[:, 1]
                 ] = real_model[:] + 1j * imag_model[:]
-                zernike_coeffs[itime, ichan, ipol] = real_coeffs + 1j * imag_coeffs
+                zernike_coeffs[itime, ichan, ipol] = max_ap * (
+                    real_coeffs + 1j * imag_coeffs
+                )
                 fit_rms[itime, ichan, ipol] = real_rms + 1j * imag_rms
 
     return zernike_coeffs, zernike_model, fit_rms, create_osa_coordinates(zernike_order)

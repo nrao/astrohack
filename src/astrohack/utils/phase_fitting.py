@@ -3,9 +3,9 @@ import toolviper.utils.logger as logger
 from numba import njit
 
 from astrohack.utils.algorithms import (
-    _least_squares_fit_block,
     least_squares_jit,
     phase_wrapping,
+    solve_normal_equations,
 )
 from astrohack.utils.constants import clight, njit_caching
 from astrohack.utils.conversion import convert_unit
@@ -41,8 +41,25 @@ def aips_like_phase_fitting(
     v_axis,
     user_phase_fit_control,
     label,
+    samples_per_pixel=1.0,
 ):
+    """
+    Fit the perturbations of a Cassegrain antenna to the phase of the aperture and remove them
+    Args:
+        amplitude: Amplitude of the aperture
+        phase: Phase of the aperture
+        pol_axis: Polarization axis of the aperture
+        freq_axis: Frequency axis of the aperture
+        telescope: Telescope object containing the optics parameters
+        u_axis: Aperture's U axis
+        v_axis: Aperture's V axis
+        user_phase_fit_control: Which perturbations to fit, see holog
+        label: Data label for messages
+        samples_per_pixel: Number of independent samples for each pixel of the aperture, below 1 for a padded beam
 
+    Returns:
+        The corrected phase, and the fitted parameters with their errors
+    """
     do_fit, phase_fit_control = _solve_phase_fitting_controls(
         user_phase_fit_control, telescope.name
     )
@@ -73,6 +90,7 @@ def aips_like_phase_fitting(
                 v_axis=v_axis,
                 amplitude_image=amplitude,
                 phase_image=phase,
+                samples_per_pixel=samples_per_pixel,
                 pointing_offset=phase_fit_control[0],
                 focus_xy_offsets=phase_fit_control[1],
                 focus_z_offset=phase_fit_control[2],
@@ -80,6 +98,16 @@ def aips_like_phase_fitting(
                 cassegrain_offset=phase_fit_control[4],
             )
         )
+
+        not_separate = np.any(np.isnan(errors), axis=(0, 1, 2)) & ~_build_ignored_array(
+            *phase_fit_control
+        )
+        if np.any(not_separate):
+            names = ", ".join(np.array(aips_par_names)[not_separate])
+            logger.warning(
+                f"{label}: The aperture phase cannot separate {names}. Their values are the smallest that fit and have "
+                f"no errors. Turn some of them off in phase_fit_control to separate them."
+            )
 
         phase_fit_results = _unpack_results(
             results, errors, pol_axis, freq_axis, pol_indexes
@@ -212,6 +240,7 @@ def _aips_phase_fitting_block(
     v_axis,
     amplitude_image,
     phase_image,
+    samples_per_pixel,
     pointing_offset,
     focus_xy_offsets,
     focus_z_offset,
@@ -255,6 +284,7 @@ def _aips_phase_fitting_block(
         v_axis: Aperture's V axis
         amplitude_image: Grading amplitude map
         phase_image: Grading phase map
+        samples_per_pixel: Number of independent samples for each pixel of the maps
         pointing_offset: enable phase slope (pointing offset)
         focus_xy_offsets: enable subreflector offset model
         focus_z_offset: enable subreflector focus (z) model
@@ -263,13 +293,14 @@ def _aips_phase_fitting_block(
 
     Returns:
         results: Array containining the fit results in convenient units
-        errors: Array containing the fit errors in convenient units
+        errors: Array containing the fit errors in convenient units, NaN if the parameter is not fitted, or not separate
+            from the others. They contain the phase noise and the surface errors, taken as independent between samples.
         corrected_phase: Phase map corrected for fitted parameters
         phase_model: Phase model used for the correction
         in_rms: Phase RMS before fitting
         out_rms: Phase RMS after fitting
     """
-    matrix, vector = _build_design_matrix_block(
+    matrix, vector, sum_of_squares, n_pixels = _build_design_matrix_block(
         pol_indexes,
         telescope.inner_radial_limit,
         telescope.diameter / 2,
@@ -292,7 +323,9 @@ def _aips_phase_fitting_block(
     matrix, vector = _ignore_non_fitted_block(ignored, matrix, vector)
 
     # #   compute the least squares solution.
-    results, variances = _least_squares_fit_block(matrix, vector)
+    results, variances = solve_normal_equations(
+        matrix, vector, sum_of_squares, n_pixels * samples_per_pixel
+    )
     #
     # Reconstruct full output for ignored parameters
     results, variances = _reconstruct_full_results_block(results, variances, ignored)
@@ -545,7 +578,7 @@ def _build_design_matrix_block(
         focal_length: Nominal focal length, in meters
 
     Returns:
-        Design matrix and associated vector
+        Upper triangle of the normal matrix and associated vector, weighted sum of the squared phases and number of pixels
     """
 
     #   focal length in cellular units
@@ -555,6 +588,8 @@ def _build_design_matrix_block(
 
     matrix = np.zeros((ntime, nchan, npols, NPAR, NPAR))
     vector = np.zeros((ntime, nchan, npols, NPAR))
+    sum_of_squares = np.zeros((ntime, nchan, npols))
+    n_pixels = np.zeros((ntime, nchan, npols))
 
     for time in range(ntime):
         for chan in range(nchan):
@@ -583,6 +618,9 @@ def _build_design_matrix_block(
                                 phase_slope,
                             )
                         )
+
+                        sum_of_squares[time, chan, ipol] += phase**2 * weight
+                        n_pixels[time, chan, ipol] += 1
 
                         #  build the design matrix.
                         vector[time, chan, ipol, 0] += phase * weight
@@ -651,7 +689,7 @@ def _build_design_matrix_block(
                         matrix[time, chan, ipol, 8, 9] += x_cass * y_cass * weight
                         matrix[time, chan, ipol, 9, 9] += y_cass * y_cass * weight
 
-    return matrix, vector
+    return matrix, vector, sum_of_squares, n_pixels
 
 
 def _reconstruct_full_results_block(results, variances, ignored):

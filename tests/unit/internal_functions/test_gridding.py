@@ -6,9 +6,13 @@ import toolviper
 
 from astrohack import get_proper_telescope, open_holog
 from astrohack.utils.algorithms import find_peak_beam_value
-from astrohack.utils.constants import clight
-from astrohack.utils.gridding import grid_1d_data, grid_beam, gridding_correction
-from astrohack.utils.ray_tracing_general import simple_axis
+from astrohack.utils.constants import clight, sig_2_fwhm
+from astrohack.utils.gridding import (
+    _compute_beam_size,
+    grid_1d_data,
+    grid_beam,
+    gridding_correction,
+)
 from astrohack.utils.verification_tools import (
     add_data_folder_to_names_in_class,
     are_dicts_close,
@@ -308,31 +312,29 @@ class TestGridAlgorithms:
                 f"Mean parallel hand peak of channel {i_chan} is not 1"
             )
 
-    def test_gaussian_convolution_grid_correction(self):
-        fake_aperture = np.full([1, 1, 1, 512, 512], 1.0 + 0j)
-        fake_axis = simple_axis([-15, 15], 0.06458)
+    @pytest.mark.parametrize("n_pix", [512, 511])
+    def test_gaussian_convolution_grid_correction(self, n_pix):
+        """The correction is the inverse of the kernel's Fourier transform, centred on index N // 2 of the aperture."""
         vla = get_proper_telescope("vla")
         reference_lambda = 0.03
         freq = clight / reference_lambda
         cell_size = 0.85 * reference_lambda / vla.diameter
-        sky_cell_size = np.array([-cell_size, cell_size])
-
+        axis = np.arange(n_pix)
         corr_aperture = gridding_correction(
-            fake_aperture, freq, vla.diameter, sky_cell_size, fake_axis, fake_axis
+            np.ones([1, 1, 1, n_pix, n_pix], dtype=complex),
+            freq,
+            vla.diameter,
+            np.array([-cell_size, cell_size]),
+            axis,
+            axis,
         )
 
-        reference_values = [
-            [[256, 256], 1.0000487915970857 + 0j],
-            [[310, 256], 1.0709547299089732 + 0j],
-            [[128, 12], 6.490130669999345 + 0j],
-            [[256, 140], 1.3965017152774735 + 0j],
-            [[500, 256], 4.2229619313395865 + 0j],
-        ]
-
-        for idx, val in reference_values:
-            assert np.isclose(corr_aperture[0, 0, 0, *idx], val), (
-                f"Aperture correction at {idx} is not what was expected"
-            )
+        # The kernel exp(-(x / width)**2) has the transform exp(-(pi * width * u)**2)
+        width = _compute_beam_size(vla.diameter, freq) / sig_2_fwhm / cell_size
+        transform = np.exp(-((np.pi * width * (axis - n_pix // 2) / n_pix) ** 2))
+        np.testing.assert_allclose(
+            corr_aperture[0, 0, 0] * np.outer(transform, transform), 1.0, rtol=1e-9
+        )
 
     @pytest.mark.parametrize("dest_delta", [0.1, 0.05, 0.025, 0.07])
     def test_1d_linear_gridding(self, dest_delta):

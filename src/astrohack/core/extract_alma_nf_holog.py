@@ -9,6 +9,7 @@ from scipy import interpolate
 
 from astrohack.antenna.telescope import get_proper_telescope
 from astrohack.io.holog_mds import AstrohackHologFile
+from astrohack.utils.algorithms import phase_wrapping
 from astrohack.utils.constants import clight
 from astrohack.visualization.plot_tools import close_figure, create_figure_and_axes
 
@@ -398,8 +399,8 @@ def _get_tp_from_asdm(asdm_object, holo_info):
     # Amplitude = sqrt(Q2 + S2)
     tp_amp = np.sqrt(tp_s**2 + tp_q**2)
 
-    # Phase = arc-tangent(Q/S)
-    tp_pha = np.arctan(tp_q / tp_s)
+    # Phase = arc-tangent(Q/S), in all four quadrants
+    tp_pha = np.arctan2(tp_q, tp_s)
 
     tp_dict = {
         "time": tp_time,
@@ -696,7 +697,7 @@ def _phase_calibration(cal, data, cal_type, plot_cal, out_base):
     """
     start = timer.time()
     pha_sol = _solve_calibration(
-        cal.time.values, cal["PHASE"].values, data.time.values, cal_type
+        cal.time.values, np.unwrap(cal["PHASE"].values), data.time.values, cal_type
     )
 
     # If pha_sol is None no phase calibration is to be performed
@@ -706,13 +707,7 @@ def _phase_calibration(cal, data, cal_type, plot_cal, out_base):
 
     pha = data["PHASE"].values.copy()
 
-    calibrated_pha = pha - pha_sol
-    calibrated_pha = np.where(
-        calibrated_pha <= -np.pi / 2, calibrated_pha + np.pi, calibrated_pha
-    )
-    calibrated_pha = np.where(
-        calibrated_pha >= np.pi / 2, calibrated_pha - np.pi, calibrated_pha
-    )
+    calibrated_pha = phase_wrapping(pha - pha_sol)
 
     data["CALIBRATED_PHASE"] = xr.DataArray(calibrated_pha, dims=["time"])
     data["PHASE_SOLUTION"] = xr.DataArray(pha_sol, dims=["time"])
@@ -908,6 +903,22 @@ def _get_time_axes(int_time, pnt_info, tp_info):
     return np.array([time_start, time_stop]).T, int_time
 
 
+def _find_flagged(times, flag_times):
+    """
+    Find the samples that lie inside a flagged interval
+    Args:
+        times: Times of the samples
+        flag_times: Start and end of the flagged intervals [n_flag, 2], in any order
+
+    Returns:
+    Boolean array, True for each flagged sample
+    """
+    flagged = np.zeros(len(times), dtype=bool)
+    for start, stop in flag_times:
+        flagged |= (times >= start) & (times <= stop)
+    return flagged
+
+
 def _match_pnt_to_time(pnt_info, time_axes, meta_dict):
     """
     Match pointing data to the new time axes
@@ -919,8 +930,7 @@ def _match_pnt_to_time(pnt_info, time_axes, meta_dict):
     Returns:
     Time matched pointing data dictionary
     """
-    flag_times = meta_dict["flagged_times"]
-    iflag = 0
+    flagged = _find_flagged(pnt_info["time"], meta_dict["flagged_times"])
     itime = 0
     the_shape = time_axes.shape
 
@@ -931,12 +941,6 @@ def _match_pnt_to_time(pnt_info, time_axes, meta_dict):
 
     for ipnt in range(pnt_info["nsamp"]):
         pnt_time = pnt_info["time"][ipnt]
-        if pnt_time > flag_times[iflag, 1]:
-            if iflag == flag_times.shape[0] - 1:
-                pass
-            else:
-                iflag += 1
-
         while pnt_time > time_axes[itime, 1]:
             if itime == the_shape[0] - 1:
                 break
@@ -944,7 +948,7 @@ def _match_pnt_to_time(pnt_info, time_axes, meta_dict):
                 itime += 1
         if pnt_time < time_axes[itime, 0]:
             continue
-        elif flag_times[iflag, 0] <= pnt_time <= flag_times[iflag, 1]:
+        elif flagged[ipnt]:
             continue
 
         pnt_dir[itime] += pnt_info["direction"][ipnt]
@@ -980,13 +984,12 @@ def _match_tp_to_time(tp_info, time_axes, meta_dict):
     Returns:
     Time matched total power data dictionary
     """
-    flag_times = meta_dict["flagged_times"]
-    iflag = 0
+    flagged = _find_flagged(tp_info.time.values, meta_dict["flagged_times"])
     itime = 0
     the_shape = [time_axes.shape[0]]
 
     tp_amp = np.zeros(the_shape)
-    tp_pha = np.zeros(the_shape)
+    tp_pha = np.zeros(the_shape, dtype=complex)
     tp_ref = np.zeros(the_shape)
     tp_wei = np.zeros(the_shape)
 
@@ -1005,12 +1008,6 @@ def _match_tp_to_time(tp_info, time_axes, meta_dict):
 
     for itp in range(tp_time_axis.shape[0]):
         tp_time = tp_time_axis[itp]
-        if tp_time > flag_times[iflag, 1]:
-            if iflag == flag_times.shape[0] - 1:
-                pass
-            else:
-                iflag += 1
-
         while tp_time > time_axes[itime, 1]:
             if itime == the_shape[0] - 1:
                 break
@@ -1018,18 +1015,19 @@ def _match_tp_to_time(tp_info, time_axes, meta_dict):
                 itime += 1
         if tp_time < time_axes[itime, 0]:
             continue
-        elif flag_times[iflag, 0] <= tp_time <= flag_times[iflag, 1]:
+        elif flagged[itp]:
             continue
 
         tp_amp[itime] += amp_values[itp]
-        tp_pha[itime] += pha_values[itp]
+        # Phases are averaged as unit phasors, so that a bin can straddle +-pi
+        tp_pha[itime] += np.exp(1j * pha_values[itp])
         tp_ref[itime] += ref_values[itp]
         tp_wei[itime] += 1.0
 
     with np.errstate(divide="ignore", invalid="ignore"):
         tp_amp /= tp_wei
-        tp_pha /= tp_wei
         tp_ref /= tp_wei
+    tp_pha = np.angle(tp_pha)
 
     new_tp_dict = {
         "time": time_axes[:, 0],

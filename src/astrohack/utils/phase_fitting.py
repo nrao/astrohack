@@ -4,7 +4,6 @@ from numba import njit
 
 from astrohack.utils.algorithms import (
     _least_squares_fit_block,
-    least_squares_jit,
     phase_wrapping,
 )
 from astrohack.utils.constants import clight, njit_caching
@@ -934,13 +933,35 @@ def _build_astigmatism_matrix(
 
 
 @njit(cache=njit_caching, nogil=True)
-def _perturbed_fit_jit(matrix, vector, fit_offset):
-    perturbed = np.empty_like(vector)
-    for i_par in range(fit_offset.shape[0]):
-        perturbed[:] = vector[:] - matrix[:, i_par] * fit_offset[i_par]
-    perturbed = np.mod(perturbed + 21 * np.pi, 2 * np.pi) - np.pi
-    result, _, _, sigma = least_squares_jit(matrix, perturbed)
-    return result, sigma
+def _perturbed_fit_jit(matrix, inverse, vector, fit_offset):
+    """
+    Fit the phase that is left when the model of a starting point is removed, wrapped to -pi to pi
+    Args:
+        matrix: Design matrix, with one row for each pixel
+        inverse: Inverse of the normal matrix, the same for all starting points
+        vector: Phase of each pixel
+        fit_offset: Parameters of the starting point
+
+    Returns:
+    The fitted parameters and the rms of the phase left by the fit
+    """
+    n_pix, npar = matrix.shape
+    projection = np.zeros(npar)
+    sum_of_squares = 0.0
+    for i_pix in range(n_pix):
+        perturbed = vector[i_pix]
+        for i_par in range(npar):
+            perturbed -= matrix[i_pix, i_par] * fit_offset[i_par]
+        perturbed = np.mod(perturbed + 21 * np.pi, 2 * np.pi) - np.pi
+        sum_of_squares += perturbed**2
+        for i_par in range(npar):
+            projection[i_par] += matrix[i_pix, i_par] * perturbed
+
+    result = np.dot(inverse, projection)
+    # Rounding can make the residual of a perfect fit slightly negative
+    residual = max(sum_of_squares - np.dot(projection, result), 0.0)
+    sigma = np.sqrt(residual / n_pix)
+    return result + fit_offset, sigma
 
 
 @njit(cache=njit_caching, nogil=True)
@@ -963,6 +984,7 @@ def _fit_perturbation_loop_jit(
         xrange = range0
         yrange = range0
 
+    inverse = np.linalg.inv(np.dot(solving_matrix.T, solving_matrix))
     sigma, result = None, None
     for ix in xrange:
         fit_offset[4] = (start[0] + ix * step) * wave_number
@@ -975,11 +997,11 @@ def _fit_perturbation_loop_jit(
                     for ib in range3:
                         fit_offset[2] = ib * step / radius * wave_number
                         result, sigma = _perturbed_fit_jit(
-                            solving_matrix, solving_vector, fit_offset
+                            solving_matrix, inverse, solving_vector, fit_offset
                         )
-                    if sigma < sigmin:
-                        sigmin = sigma
-                        best_fit = result
+                        if sigma < sigmin:
+                            sigmin = sigma
+                            best_fit = result
     return sigmin, best_fit
 
 
@@ -1021,7 +1043,6 @@ def _clic_full_phase_fitting(
     if npar == 7:
         best_fit[7] = np.sin(2 * astangle) * best_fit[6]
         best_fit[6] = np.cos(2 * astangle) * best_fit[6]
-    print(best_fit)
     return best_fit, phase_model
 
 

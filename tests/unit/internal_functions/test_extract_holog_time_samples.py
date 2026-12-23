@@ -37,7 +37,8 @@ def _extract_three_scans(monkeypatch, time_smoothing_interval=None):
     """Extract three scans of 13 integrations of 1 s, whose visibilities and pointing hold their own TIME.
 
     The visibilities are TIME - START and the directional cosines RATE * (TIME - START). Between the scans the antenna
-    points at (0, 0), so that a pointing sample from there changes the mean of a time sample.
+    slews to (0, 0) and back. The pointing is sampled at the edges of the integrations, where the rounding of TIME
+    must not decide which integration a pointing sample belongs to.
     """
     first_times = START + np.array([0.5, 20.7, 40.9])
     times = (first_times[:, None] + np.arange(N_INTEGRATIONS)).ravel()
@@ -71,13 +72,14 @@ def _extract_three_scans(monkeypatch, time_smoothing_interval=None):
         ),
     )
 
-    pnt_time = START - 5 + 0.05 + 0.1 * np.arange(650)
-    in_scan = np.any(
-        (pnt_time[:, None] > first_times - 0.5)
-        & (pnt_time[:, None] < first_times - 0.5 + N_INTEGRATIONS),
-        axis=1,
+    pnt_time = START - 5 + 0.1 * np.arange(650)
+    scan_starts = first_times - 0.5
+    scan_ends = scan_starts + N_INTEGRATIONS
+    knots = np.stack([scan_starts - 1, scan_starts, scan_ends, scan_ends + 1], axis=1)
+    on_scan = np.array([0, 1, 1, 0])
+    position = np.interp(
+        pnt_time, knots.ravel(), (RATE * (knots - START) * on_scan).ravel()
     )
-    position = np.where(in_scan, RATE * (pnt_time - START), 0.0)
     pnt_xds = xr.Dataset(
         {
             key: (("time", "az_el"), np.stack([position, position], axis=1))

@@ -153,10 +153,9 @@ def chunked_average(data, weight, avg_map, avg_freq):
     data_avg = np.zeros(data_avg_shape, dtype=np.complex128)
     weight_sum = np.zeros(data_avg_shape, dtype=np.float64)
 
-    index = 0
-
     for avg_index in avg_chan_index:
-        while (index < n_chan) and (avg_map[index] == avg_index):
+        # The channels can be in ascending or in descending order of frequency
+        for index in np.flatnonzero(avg_map == avg_index):
             # Most probably will have to unravel assignment
             data_avg[:, avg_index, :] = (
                 data_avg[:, avg_index, :] + weight[:, index, :] * data[:, index, :]
@@ -164,8 +163,6 @@ def chunked_average(data, weight, avg_map, avg_freq):
             weight_sum[:, avg_index, :] = (
                 weight_sum[:, avg_index, :] + weight[:, index, :]
             )
-
-            index = index + 1
 
         for time_index in range(n_time):
             for pol_index in range(n_pol):

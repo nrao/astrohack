@@ -286,7 +286,8 @@ def _normalize_beam(beam_grid, n_chan, pol_axis, datalabel):
                 logger.error(f"{datalabel}: Has gridding problems!")
                 raise ValueError(f"{datalabel}: Has gridding problems!")
 
-            normalization = np.abs(0.5 * (p1_peak + p2_peak))
+            # Mean of the amplitudes: the complex mean is too small when the hands differ in phase
+            normalization = 0.5 * (np.abs(p1_peak) + np.abs(p2_peak))
 
             if normalization == 0:
                 logger.warning("Peak of zero found! Setting normalization to unity.")

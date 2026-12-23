@@ -1,8 +1,12 @@
 from types import SimpleNamespace
 
+import astropy.units as u
 import numpy as np
 import pytest
 import xarray as xr
+from astropy.coordinates import EarthLocation
+from astropy.time import Time
+from astropy.utils import iers
 
 from astrohack.core import extract_holog
 from astrohack.core.beamcut import _extract_cuts_from_visibilities
@@ -11,6 +15,8 @@ from astrohack.core.extract_holog import _drop_moving_time_samples
 START = 5.0e9
 N_INTEGRATIONS = 13
 RATE = 1.0e-5  # [rad/s], far below lambda/D per integration
+SOURCE = (1.5, 0.87)  # right ascension and declination [rad]
+POSITION = (-1.6e6, -5.04e6, 3.55e6)  # of the antennas [m]
 
 
 class _Table:
@@ -57,11 +63,11 @@ def _extract_three_scans(monkeypatch, time_smoothing_interval=None):
             SCAN_NUMBER=np.repeat([1, 2, 3], N_INTEGRATIONS),
             FIELD_ID=np.zeros(n_row, dtype=int),
         ),
-        "FIELD": _Table(NAME=np.array(["source"]), PHASE_DIR=np.zeros((1, 1, 2))),
+        "FIELD": _Table(NAME=np.array(["source"]), PHASE_DIR=np.array([[SOURCE]])),
         "OBSERVATION": _Table(
             TIME_RANGE=np.array([[START, START + 60]]), TELESCOPE_NAME=["EVLA"]
         ),
-        "ANTENNA": _Table(POSITION=np.array([[-1.6e6, -5.04e6, 3.55e6]] * 2)),
+        "ANTENNA": _Table(POSITION=np.array([POSITION] * 2)),
     }
     monkeypatch.setattr(
         extract_holog,
@@ -141,6 +147,39 @@ def test_visibilities_and_pointing_have_the_time_of_their_sample(
     )
     assert time.size == 3 * np.ceil(N_INTEGRATIONS / (n_per_sample or 1))
     assert np.all(xds.WEIGHT.sum("time") == 3 * N_INTEGRATIONS)
+
+
+def test_parallactic_angles_are_those_of_the_source(monkeypatch):
+    """The first, middle and last parallactic angle agree with the hour angle of the source."""
+    monkeypatch.setattr(iers.conf, "auto_download", False)
+    xds = _extract_three_scans(monkeypatch)
+    site = EarthLocation.from_geocentric(*POSITION, unit=u.m)
+    times = Time(xds.time.values[[0, xds.sizes["time"] // 2, -1]] / 86400, format="mjd")
+    hour_angle = times.sidereal_time("mean", site.lon).rad - SOURCE[0]
+    expected = np.arctan2(
+        np.sin(hour_angle),
+        np.tan(site.lat.rad) * np.cos(SOURCE[1])
+        - np.sin(SOURCE[1]) * np.cos(hour_angle),
+    )
+    difference = np.exp(1j * (xds.attrs["parallactic_samples"] - expected))
+    # The precession since J2000 changes the angles by less than a degree
+    np.testing.assert_allclose(np.angle(difference), 0, atol=0.02)
+
+
+def test_central_azimuth_and_elevation():
+    """The centre of a map is the sample closest to the source."""
+    lm = np.full((9, 2), 0.02)
+    lm[4] = [1e-5, 1e-4]
+    lm[5] = [1e-2, -1e-4]
+    encoder = np.stack([np.linspace(1.0, 1.4, 9), np.linspace(0.6, 0.8, 9)], axis=1)
+    pnt_xds = xr.Dataset(
+        {
+            "ENCODER": (("time", "az_el"), encoder),
+            "DIRECTIONAL_COSINES": (("time", "lm"), lm),
+        }
+    )
+    info = extract_holog._get_az_el_characteristics(pnt_xds, np.full(9, True))
+    np.testing.assert_array_equal(info["center"], encoder[4])
 
 
 def test_beamcut_keeps_all_time_samples_of_a_scan(monkeypatch):

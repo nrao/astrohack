@@ -114,7 +114,10 @@ def _extract_three_scans(monkeypatch, time_smoothing_interval=None):
                 "ref_ant_per_map_ant_tuple": ((1,),),
                 "sel_state_ids": [],
                 "boresight_state_ids": [],
-                "chan_setup": {"chan_freq": 14.0e9 + 2.0e6 * np.arange(n_chan)},
+                "chan_setup": {
+                    "chan_freq": 14.0e9 + 2.0e6 * np.arange(n_chan),
+                    "chan_width": np.full(n_chan, 2.0e6),
+                },
                 "pol_setup": {"pol": ["RR", "RL", "LR", "LL"]},
             },
         },

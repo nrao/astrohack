@@ -15,7 +15,7 @@ def _white_list_creation(key_prefix, looping_dict, param_dict):
     return white_list
 
 
-def _add_exec_data_to_param_dict(data_for_exec, param_dict):
+def _add_exec_data_to_param_dict(data_for_exec, param_dict, genealogy):
     # param_dict is modified in place!
     if isinstance(data_for_exec, xr.DataTree):
         param_dict["xdt_data"] = data_for_exec
@@ -25,6 +25,7 @@ def _add_exec_data_to_param_dict(data_for_exec, param_dict):
         param_dict["dic_data"] = data_for_exec
     else:
         param_dict["unk_data"] = data_for_exec
+    param_dict["genealogy"] = genealogy
 
 
 def _factorized_graph_execution_return(status, ret_list, fetch_ret):
@@ -45,10 +46,13 @@ def _construct_general_graph_recursively(
     key_order,
     output_mds,
     parallel,
-    oneup=None,
+    genealogy=None,
+    depth=0,
 ):
+    if genealogy is None:
+        genealogy = []
     if len(key_order) == 0:
-        _add_exec_data_to_param_dict(looping_dict, param_dict)
+        _add_exec_data_to_param_dict(looping_dict, param_dict, genealogy)
         if output_mds is None:
             args = [param_dict]
         else:
@@ -74,14 +78,15 @@ def _construct_general_graph_recursively(
                     key_order=key_order[1:],
                     output_mds=output_mds,
                     parallel=parallel,
-                    oneup=item,
+                    genealogy=[*genealogy[:depth], item],
+                    depth=depth + 1,
                 )
 
             else:
-                if oneup is None:
-                    logger.warning(f"{item} is not present in looping dict")
+                if len(genealogy) == 0:
+                    logger.warning(f"{item} is not present in input data")
                 else:
-                    logger.warning(f"{item} is not present for {oneup}")
+                    logger.warning(f"{item} is not present for {genealogy}")
 
 
 def create_and_execute_graph_from_dict(
@@ -149,7 +154,9 @@ def _sub_graph_execution_for_plots(
         for lvl1_item in lvl1_white_list:
             if lvl1_item in looping_dict:
                 this_param_dict = copy.deepcopy(param_dict)
-                _add_exec_data_to_param_dict(looping_dict[lvl1_item], this_param_dict)
+                _add_exec_data_to_param_dict(
+                    looping_dict[lvl1_item], this_param_dict, None
+                )
                 this_param_dict[f"this_{lvl1_key_prefix}"] = lvl1_item
                 result_list.append(chunk_function(this_param_dict))
             else:
@@ -165,7 +172,7 @@ def _sub_graph_execution_for_plots(
                     if lvl2_item in looping_dict[lvl1_item]:
                         this_param_dict = copy.deepcopy(param_dict)
                         _add_exec_data_to_param_dict(
-                            looping_dict[lvl1_item][lvl2_item], this_param_dict
+                            looping_dict[lvl1_item][lvl2_item], this_param_dict, None
                         )
                         this_param_dict[f"this_{lvl1_key_prefix}"] = lvl1_item
                         this_param_dict[f"this_{lvl2_key_prefix}"] = lvl2_item

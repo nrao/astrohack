@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from astrohack.core import locit
+from astrohack.utils.algorithms import least_squares, least_squares_jit
 
 
 @pytest.mark.parametrize("fit_rate", [False, True])
@@ -37,3 +38,20 @@ def test_engines_agree(fit_kterm, fit_rate):
     )
     np.testing.assert_array_less(np.abs(fit - scipy_fit), 0.01 * errors)
     np.testing.assert_allclose(errors, np.sqrt(scipy_variance), rtol=1e-3)
+
+
+@pytest.mark.parametrize("engine", ["numpy", "numba", "numba as Python"])
+def test_errors_of_a_mean(engine):
+    """Test the errors of both least squares functions on a mean, where they are known"""
+    samples = np.array([1.0, 2.0, 4.0, 5.0])
+    ones = np.ones([4, 1])
+    if engine == "numpy":
+        mean, variance, _, sigma = least_squares(ones, samples, return_sigma=True)
+    elif engine == "numba":
+        mean, variance, _, sigma = least_squares_jit(ones, samples)
+    else:
+        mean, variance, _, sigma = least_squares_jit.py_func(ones, samples)
+
+    np.testing.assert_allclose(mean, 3)
+    np.testing.assert_allclose(sigma, samples.std(ddof=1))
+    np.testing.assert_allclose(variance, samples.var(ddof=1) / 4)

@@ -50,8 +50,8 @@ def parse(pipelie_type, stages):
     parser.add_argument(
         "-f",
         "--fringefit-source",
-        default="0319+415",
-        help="Fringe fit source, default is 0319+415",
+        default=None,
+        help="Fringe fit source, None means that the source is chosen from a list of ranked calibrators, default is %(default)s",
     )
 
     parser.add_argument(
@@ -135,7 +135,7 @@ def fetch_ms_data(param_dict):
     # Ms data fetching and some consistency checks
     pnt_intent = "CALIBRATE_POINTING#ON_SOURCE"
     msmd = casatools.msmetadata()
-    msmd.open(param_dict["msname"])
+    msmd.open(param_dict["ms_name"])
     ant_names = msmd.antennanames()
     field_names = msmd.fieldnames()
     spw_list = msmd.spwsforintent(pnt_intent)
@@ -155,10 +155,23 @@ def fetch_ms_data(param_dict):
             error_msgs.append(
                 f"Chosen refant ({param_dict['refant']}) not present in ms."
             )
-    if param_dict["fringefit_source"] not in field_names:
-        error_msgs.append(
-            f"Chosen fringefit source ({param_dict['fringefit_source']}) not present in ms."
-        )
+
+    if param_dict["use_fringefit_locit"]:
+        # Here the choice of a fringefit source is irrelevant
+        pass
+    else:
+        if param_dict["fringefit_source"] is None:
+            success, msg_or_source = choose_fringefit_calibrator(field_names)
+            if success:
+                param_dict["fringefit_source"] = msg_or_source
+            else:
+                error_msgs.append(msg_or_source)
+        else:
+            if param_dict["fringefit_source"] not in field_names:
+                error_msgs.append(
+                    f"Chosen fringefit source ({param_dict['fringefit_source']}) not present in ms."
+                )
+
     if nchan.size != 1:
         error_msgs.append(
             "Spectral windows are not consistent with each other, is this really a pointing ms?"
@@ -167,6 +180,54 @@ def fetch_ms_data(param_dict):
         raise RuntimeError("\n".join(error_msgs))
 
     return param_dict
+
+
+def choose_fringefit_calibrator(field_names: list):
+    # In this list the order is importance, i.e. the first in the list is the most desirable calibrator
+    # and the last the least, etc. Desirability is based on Intensity and Stability and how commonly source
+    # appear in pointing scripts.
+    # This list was provided by Pedro Beaklini from VLA operations.
+    ranked_calibrators = [
+        "0319+415",
+        "1229+020",
+        "1640+397",
+        "1256-057",
+        "2253+161",
+        "1512-090",
+        "1751+096",
+        "0854+201",
+        "0238+166",
+        "1733-130",
+        "0217+738",
+        "0102+584",
+        "0359+508",
+        "0420-014",
+        "0609-157",
+        "0738+177",
+        "1058+015",
+        "1130-148",
+        "1310+323",
+        "1331+305",
+        "1613+342",
+        "1743-038",
+        "1829+487",
+        "1924-292",
+        "1927+739",
+        "2025+337",
+        "2131-121",
+        "2136+006",
+        "2202+422",
+        "2232+117",
+    ]
+
+    for choice_calibrator in ranked_calibrators:
+        if choice_calibrator in field_names:
+            return True, choice_calibrator
+
+    return (
+        False,
+        "None of the choice calibrators appear in this data set a fringefit source needs to be given by hand",
+    )
 
 
 def param_init(param_dict: dict, msger: MessageBoard):
@@ -211,7 +272,7 @@ def run_casa_pre_locit_steps(param_dict: dict, msger: MessageBoard):
     run_casatask(
         "split",
         {
-            "vis": param_dict["msname"],
+            "vis": param_dict["ms_name"],
             "outputvis": param_dict["pointing_only_ms"],
             "intent": param_dict["intent"],
             "datacolumn": "data",
@@ -389,7 +450,6 @@ def run_astrohack_exports(param_dict: dict, msger: MessageBoard):
     astrohack_param_dict = {
         "destination": param_dict["exports_name"],
         "ant": param_dict["antenna"],
-        "filename": f"{param_dict['exports_name']}/parminator.par",
         "parallel": False,
         "dpi": param_dict["dpi"],
         "delay_limits": param_dict["delay_limits"],
@@ -401,7 +461,6 @@ def run_astrohack_exports(param_dict: dict, msger: MessageBoard):
         position_mds.plot_delays,
         position_mds.plot_position_corrections,
         position_mds.export_locit_fit_results,
-        position_mds.export_results_to_parminator,
     ]
 
     for plot_method in plotting_methods:
@@ -418,6 +477,12 @@ def run_astrohack_exports(param_dict: dict, msger: MessageBoard):
     )
     position_mds.print_array_configuration(
         save_to=f"{param_dict['exports_name']}/array_configuration.txt"
+    )
+    position_mds.export_results_to_parminator(
+        filename=f"{param_dict['exports_name']}/parminator.par",
+    )
+    position_mds.export_results_for_weblog(
+        filename=f"{param_dict['exports_name']}/weblog_output.txt"
     )
     return
 
@@ -436,46 +501,65 @@ def make_single_antenna_phase_over_time(
     import matplotlib.ticker as ticker
 
     def forward(x_val):
-        return np.interp(x_val, plt_times, scan_list)
+        return np.interp(
+            x_val, plt_times[finite_selection], scan_list[finite_selection]
+        )
 
     def inverse(x_val):
-        return np.interp(x_val, scan_list, plt_times)
+        return np.interp(
+            x_val, scan_list[finite_selection], plt_times[finite_selection]
+        )
 
+    invalid_times = np.all(~np.isfinite(plt_times))
     corr_styles = ["+", "x"]
-    fig, ax = create_figure_and_axes(None, [1, 1])
-    for i_corr, corr in enumerate(corr_axis):
-        legend = f"{corr}"
-        ax.plot(
-            plt_times,
-            raw_phases[:, :, i_corr],
-            f"r{corr_styles[i_corr]}",
-            label=f"DATA, {legend}",
+    n_spw = raw_phases.shape[1]
+    fig_size = (7, n_spw * 5)
+    finite_selection = np.isfinite(plt_times)
+    fig, axes = create_figure_and_axes(fig_size, [n_spw, 1])
+    for i_spw in range(n_spw):
+        ax = axes[i_spw]
+        spw_invalid = invalid_times or np.all(~np.isfinite(corr_phases[:, i_spw, :]))
+        for i_corr, corr in enumerate(corr_axis):
+            legend = f"{corr}"
+            if spw_invalid:
+                ax.plot(0, 0, label=f"No DATA for {legend}", alpha=0)
+            else:
+                ax.plot(
+                    plt_times[finite_selection],
+                    raw_phases[finite_selection, i_spw, i_corr],
+                    f"r{corr_styles[i_corr]}",
+                    label=f"DATA, {legend}",
+                )
+                ax.plot(
+                    plt_times[finite_selection],
+                    corr_phases[finite_selection, i_spw, i_corr],
+                    f"b{corr_styles[i_corr]}",
+                    label=f"CORRECTED, {legend}",
+                )
+        raw_rms = data_statistics(raw_phases[:, i_spw, :])["rms"]
+        corr_rms = data_statistics(corr_phases[:, i_spw, :])["rms"]
+        ax.legend(fontsize=5)
+        ax.set_xlabel("Time since observation start [hour]")
+        ax.set_ylabel("Phase [deg]")
+        ax.set_ylim([-180, 180])
+        if not spw_invalid:
+            secax = ax.secondary_xaxis("top", functions=(forward, inverse))
+            secax.set_xlabel("Scan number")
+            scan_step = int(round(scan_list[-1] / 20))
+            secax.xaxis.set_major_locator(ticker.MultipleLocator(scan_step))
+            secax.tick_params(axis="x", rotation=90)
+
+        if corr_rms < 0.3 * raw_rms:
+            status = "Greatly improved!"
+        elif corr_rms < 0.8 * raw_rms:
+            status = "Improved!"
+        else:
+            status = "Not improved..."
+        ax.set_title(
+            f"SPW: {i_spw}, data RMS: {raw_rms:.2f} [deg], corrected RMS: {corr_rms:.2f} [deg] ({status})"
         )
-        ax.plot(
-            plt_times,
-            corr_phases[:, :, i_corr],
-            f"b{corr_styles[i_corr]}",
-            label=f"CORRECTED, {legend}",
-        )
-    raw_rms = data_statistics(raw_phases)["rms"]
-    corr_rms = data_statistics(corr_phases)["rms"]
-    ax.legend()
-    ax.set_xlabel("Time since observation start [hour]")
-    ax.set_ylabel("Phase [deg]")
-    ax.set_ylim([-180, 180])
-    secax = ax.secondary_xaxis("top", functions=(forward, inverse))
-    secax.set_xlabel("Scan number")
-    secax.xaxis.set_major_locator(ticker.MultipleLocator(5))
-    if corr_rms < 0.3 * raw_rms:
-        status = "Greatly improved!"
-    elif corr_rms < 0.8 * raw_rms:
-        status = "Improved!"
-    else:
-        status = "Not improved..."
-    ax.set_title(
-        f"data RMS: {raw_rms:.2f} [deg], corrected RMS: {corr_rms:.2f} [deg] ({status})"
-    )
-    filter_duplicates_in_legend(ax)
+        filter_duplicates_in_legend(ax)
+
     close_figure(
         fig,
         f"Phases before and after antenna position corrections for {ant_name}&{refant_name}",
@@ -485,6 +569,25 @@ def make_single_antenna_phase_over_time(
         True,
     )
     return
+
+
+def get_refant(param_dict: dict):
+    from xradio._utils._casacore.backend import tables
+
+    phase_cal_table = param_dict["phase_caltable"]
+
+    caltable = tables.table(phase_cal_table)
+    refant_ids = caltable.getcol("ANTENNA2")
+    caltable.close()
+
+    ant_table = tables.table(phase_cal_table + "/ANTENNA")
+    ant_names = ant_table.getcol("NAME")
+    ant_table.close()
+
+    refants, counts = np.unique(refant_ids, return_counts=True)
+    actual_refant_id = refants[np.argmax(counts)]
+    actual_refant_name = ant_names[actual_refant_id]
+    return actual_refant_id, actual_refant_name
 
 
 def make_all_antenna_phases_plot(
@@ -528,8 +631,8 @@ def make_all_antenna_phases_plot(
     n_corrs = corr_axis.shape[0]
 
     first_time = np.min(np.unique(vis_time))
+    refant_id, refant_name = get_refant(param_dict)
 
-    refant_id = ms_ant_names.index(param_dict["refant"])
     for ant_name in ant_names:
         if ant_name == param_dict["refant"]:
             continue
@@ -577,7 +680,7 @@ def make_all_antenna_phases_plot(
 
         make_single_antenna_phase_over_time(
             param_dict["exports_name"],
-            param_dict["refant"],
+            refant_name,
             ant_name,
             corr_axis,
             scan_list,
@@ -695,6 +798,10 @@ def prepare_html_report(param_dict: dict, msger: MessageBoard):
     html_body += add_preformatted_text_file_to_html(
         f"{exports_name}/parminator.par",
         "Proposed parminator corrections",
+    )
+
+    html_body += add_preformatted_text_file_to_html(
+        f"{exports_name}/weblog_output.txt", "Weblog compatible position table"
     )
 
     pos_mds = open_position(param_dict["position_name"])

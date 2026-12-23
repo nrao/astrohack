@@ -210,8 +210,8 @@ def process_holog_chunk(holog_chunk_params: dict, output_mds: AstrohackImageFile
                     pol_axis,
                     freq_axis,
                     telescope,
-                    u_axis,
-                    v_axis,
+                    u_prime,
+                    v_prime,
                     holog_chunk_params["phase_fit_control"],
                     label,
                 )

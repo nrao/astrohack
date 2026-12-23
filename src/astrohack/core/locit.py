@@ -798,23 +798,11 @@ def _solve_linear_algebra(coordinates, delays, fit_kterm, fit_rate):
     Returns:
     The fit results and the diagonal of the covariance matrix.
     """
-    npar = 4 + fit_rate + fit_kterm
+    system = np.array(
+        [_system_coefficients(sample, fit_kterm, fit_rate) for sample in coordinates.T]
+    )
 
-    system = np.zeros([npar, npar])
-    vector = np.zeros([npar])
-    n_samples = coordinates.shape[1]
-    for i_sample in range(n_samples):
-        coeffs = _system_coefficients(coordinates[:, i_sample], fit_kterm, fit_rate)
-        for irow in range(npar):
-            for icol in range(irow + 1):
-                system[irow, icol] += coeffs[irow] * coeffs[icol]
-            vector[irow] += delays[i_sample] * coeffs[irow]
-
-    for irow in range(1, npar):
-        for icol in range(irow):
-            system[icol, irow] = system[irow, icol]
-
-    fit, variance, _ = least_squares(system, vector)
+    fit, variance, _ = least_squares(system, delays)
 
     return fit, variance
 

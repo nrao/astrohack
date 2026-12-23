@@ -243,8 +243,8 @@ def least_squares(system, vector, return_sigma=False):
     Least squares fitting of a system of linear equations
     The variances are simplified as the diagonal of the covariances
     Args:
-        system: System matrix to be solved
-        vector: Vector that represents the right hand side of the system
+        system: Design matrix, with one row for each sample
+        vector: Vector with the samples
         return_sigma: Return sigma value
 
     Returns:
@@ -258,12 +258,8 @@ def least_squares(system, vector, return_sigma=False):
         )
 
     result, residuals, _, _ = np.linalg.lstsq(system, vector, rcond=None)
-    dof = len(vector) - len(result)
-    if dof > 0:
-        errs = (vector - np.dot(system, result)) / dof
-    else:
-        errs = vector - np.dot(system, result)
-    sigma2 = np.sum(errs**2)
+    dof = max(len(vector) - len(result), 1)
+    sigma2 = np.sum((vector - np.dot(system, result)) ** 2) / dof
     covar = np.linalg.inv(np.dot(system.T, system))
     variance = np.diag(sigma2 * covar)
 
@@ -293,12 +289,8 @@ def least_squares_jit(system, vector):
         )
 
     result, residuals, _, _ = np.linalg.lstsq(system, vector)
-    dof = len(vector) - len(result)
-    if dof > 0:
-        errs = (vector - np.dot(system, result)) / dof
-    else:
-        errs = vector - np.dot(system, result)
-    sigma2 = np.sum(errs**2)
+    dof = max(len(vector) - len(result), 1)
+    sigma2 = np.sum((vector - np.dot(system, result)) ** 2) / dof
     covar = np.linalg.inv(np.dot(system.T, system))
     variance = np.diag(sigma2 * covar)
     return result, variance, residuals, np.sqrt(sigma2)

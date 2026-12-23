@@ -361,17 +361,11 @@ def grid_1d_data(
         check_is_proper_shape(datum, [orig_ax.shape[0], second_dim_len])
 
     dest_delta = np.median(np.diff(dest_ax))
-    orig_delta = np.median(np.diff(orig_ax))
 
     if method == "linear":
-        if orig_delta < dest_delta:
-            new_y_data, weights = _linear_interpolate_under_sample(
-                dest_ax, orig_ax, dest_delta, y_data
-            )
-        else:
-            new_y_data, weights = _liner_interpolate_over_sample(
-                dest_ax, orig_ax, orig_delta, y_data
-            )
+        new_y_data, weights = _mean_of_linear_interpolant(
+            dest_ax, orig_ax, dest_delta, y_data
+        )
 
     elif method == "gaussian":
         new_y_data, weights = _gaussian_convolution_1d_jit(
@@ -428,51 +422,41 @@ def _create_new_data_and_weights(dest_ax, y_data):
 
 
 @njit(cache=njit_caching, nogil=True)
-def _get_ordered_axis_index(coor, i_pos, axis, half_int):
-    if i_pos == axis.shape[0]:
-        return -1
-    while coor > axis[i_pos] + half_int:
-        i_pos += 1
-        if i_pos == axis.shape[0]:
-            return -1
-    return i_pos
+def _mean_of_linear_interpolant(dest_ax, orig_ax, dest_delta, y_data):
+    """
+    Mean over an interval of dest_delta around each point of dest_ax of the straight lines between the points of y_data.
+    A mean of the points inside the interval would depend on the rounding of points that lie on its edges.
+    Args:
+        dest_ax: Ordered destination axis
+        orig_ax: Ordered axis of y_data
+        dest_delta: Length of the interval
+        y_data: Y data list
 
-
-@njit(cache=njit_caching, nogil=True)
-def _linear_interpolate_under_sample(dest_ax, orig_ax, dest_delta, y_data):
-    half_int_dest = dest_delta / 2
-
+    Returns:
+        Integral over the part of the interval that lies inside orig_ax, and the length of this part
+    """
     new_y_data, weights = _create_new_data_and_weights(dest_ax, y_data)
 
-    i_dest = 0
-    for i_orig, coor in enumerate(orig_ax):
-        i_dest = _get_ordered_axis_index(coor, i_dest, dest_ax, half_int_dest)
-        if i_dest < 0:
-            break
-        if coor < dest_ax[i_dest] - half_int_dest:
-            continue
-
-        weights[i_dest] += 1
-        for i_data, datum in enumerate(y_data):
-            for i_3dim in range(new_y_data.shape[2]):
-                new_y_data[i_data, i_dest, i_3dim] += datum[i_orig, i_3dim]
-
-    return new_y_data, weights
-
-
-@njit(cache=njit_caching, nogil=True)
-def _liner_interpolate_over_sample(dest_ax, orig_ax, orig_delta, y_data):
-    half_int_orig = orig_delta / 2
-    new_y_data, weights = _create_new_data_and_weights(dest_ax, y_data)
-
-    i_orig = 0
     for i_dest, coor in enumerate(dest_ax):
-        i_orig = _get_ordered_axis_index(coor, i_orig, orig_ax, half_int_orig)
-
-        weights[i_dest] += 1
-        for i_data, datum in enumerate(y_data):
-            for i_3dim in range(new_y_data.shape[2]):
-                new_y_data[i_data, i_dest, i_3dim] += datum[i_orig, i_3dim]
+        start = max(coor - dest_delta / 2, orig_ax[0])
+        stop = min(coor + dest_delta / 2, orig_ax[-1])
+        i_orig = max(np.searchsorted(orig_ax, start, side="right") - 1, 0)
+        while i_orig < orig_ax.shape[0] - 1 and orig_ax[i_orig] < stop:
+            lower = max(start, orig_ax[i_orig])
+            upper = min(stop, orig_ax[i_orig + 1])
+            if upper > lower:
+                # The mean of a straight line is its value in the middle
+                fraction = ((lower + upper) / 2 - orig_ax[i_orig]) / (
+                    orig_ax[i_orig + 1] - orig_ax[i_orig]
+                )
+                weights[i_dest] += upper - lower
+                for i_data, datum in enumerate(y_data):
+                    for i_3dim in range(new_y_data.shape[2]):
+                        new_y_data[i_data, i_dest, i_3dim] += (upper - lower) * (
+                            (1 - fraction) * datum[i_orig, i_3dim]
+                            + fraction * datum[i_orig + 1, i_3dim]
+                        )
+            i_orig += 1
 
     return new_y_data, weights
 

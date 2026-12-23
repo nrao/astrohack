@@ -1,6 +1,7 @@
 import shutil
 
 import numpy as np
+import pytest
 import toolviper
 
 from astrohack import get_proper_telescope, open_holog
@@ -333,15 +334,27 @@ class TestGridAlgorithms:
                 f"Aperture correction at {idx} is not what was expected"
             )
 
-    def test_1d_linear_gridding(self):
-        method = "linear"
-        self.resample_weight_test(method, True, 1.0)
+    @pytest.mark.parametrize("dest_delta", [0.1, 0.05, 0.025, 0.07])
+    def test_1d_linear_gridding(self, dest_delta):
+        """The mean of a steady motion over an interval is its value in the middle, wherever the samples lie."""
+        dest_x_axis = np.arange(1, 999, dest_delta)
+        # One sample occurs twice
+        orig_x_axis = np.insert(self.orig_x_axis, 5000, self.orig_x_axis[5000])
+        resamp_y = grid_1d_data(
+            dest_x_axis,
+            orig_x_axis,
+            [np.stack([orig_x_axis, -2 * orig_x_axis], axis=1)],
+            "linear",
+            "test origin",
+            "test linear",
+            gaussian_fallback=False,
+        )
+        np.testing.assert_allclose(
+            resamp_y[0], np.stack([dest_x_axis, -2 * dest_x_axis], axis=1), atol=1e-9
+        )
 
-        self.resample_weight_test(method, False, [1.0, 2.0, 3.0])
-
-        self.resample_nan_count(method, False, 3)
-
-        self.resample_nan_count(method, True, 0)
+        # An irregular axis leaves no NaN
+        self.resample_nan_count("linear", False, 0)
 
     def test_1d_gaussian_gridding(self):
         method = "gaussian"

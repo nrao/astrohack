@@ -1,7 +1,152 @@
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 import xarray as xr
 
+from astrohack.core import extract_holog
+from astrohack.core.beamcut import _extract_cuts_from_visibilities
 from astrohack.core.extract_holog import _drop_moving_time_samples
+
+START = 5.0e9
+N_INTEGRATIONS = 13
+RATE = 1.0e-5  # [rad/s], far below lambda/D per integration
+
+
+class _Table:
+    """The columns of a measurement set table."""
+
+    def __init__(self, **columns):
+        self.columns = columns
+
+    def getcol(self, name):
+        return self.columns[name]
+
+    def close(self):
+        pass
+
+
+class _HologFile:
+    """Keeps the dataset that extract_holog would write to the holog file."""
+
+    def add_node(self, xds, _):
+        self.xds = xds
+
+
+def _extract_three_scans(monkeypatch, time_smoothing_interval=None):
+    """Extract three scans of 13 integrations of 1 s, whose visibilities and pointing hold their own TIME.
+
+    The visibilities are TIME - START and the directional cosines RATE * (TIME - START). Between the scans the antenna
+    points at (0, 0), so that a pointing sample from there changes the mean of a time sample.
+    """
+    first_times = START + np.array([0.5, 20.7, 40.9])
+    times = (first_times[:, None] + np.arange(N_INTEGRATIONS)).ravel()
+    n_row, n_chan, n_pol = times.size, 9, 4
+    tables = {
+        "main": _Table(
+            DATA=np.broadcast_to(
+                (times - START + 0j)[:, None, None], (n_row, n_chan, n_pol)
+            ),
+            WEIGHT=np.ones((n_row, n_pol)),
+            ANTENNA1=np.zeros(n_row, dtype=int),
+            ANTENNA2=np.ones(n_row, dtype=int),
+            TIME=times,
+            FLAG=np.zeros((n_row, n_chan, n_pol), dtype=bool),
+            FLAG_ROW=np.zeros(n_row, dtype=bool),
+            SCAN_NUMBER=np.repeat([1, 2, 3], N_INTEGRATIONS),
+            FIELD_ID=np.zeros(n_row, dtype=int),
+        ),
+        "FIELD": _Table(NAME=np.array(["source"]), PHASE_DIR=np.zeros((1, 1, 2))),
+        "OBSERVATION": _Table(
+            TIME_RANGE=np.array([[START, START + 60]]), TELESCOPE_NAME=["EVLA"]
+        ),
+        "ANTENNA": _Table(POSITION=np.array([[-1.6e6, -5.04e6, 3.55e6]] * 2)),
+    }
+    monkeypatch.setattr(
+        extract_holog,
+        "ctables",
+        SimpleNamespace(
+            table=lambda name, **_: tables[name.replace("::", "/").split("/")[-1]],
+            taql=lambda _: tables["main"],
+        ),
+    )
+
+    pnt_time = START - 5 + 0.05 + 0.1 * np.arange(650)
+    in_scan = np.any(
+        (pnt_time[:, None] > first_times - 0.5)
+        & (pnt_time[:, None] < first_times - 0.5 + N_INTEGRATIONS),
+        axis=1,
+    )
+    position = np.where(in_scan, RATE * (pnt_time - START), 0.0)
+    pnt_xds = xr.Dataset(
+        {
+            key: (("time", "az_el"), np.stack([position, position], axis=1))
+            for key in (
+                "DIRECTION",
+                "DIRECTIONAL_COSINES",
+                "ENCODER",
+                "POINTING_OFFSET",
+                "TARGET",
+            )
+        },
+        coords={"time": pnt_time},
+        attrs={"antenna_info": {"name": "ea01", "station": "N01"}},
+    )
+
+    holog_file = _HologFile()
+    extract_holog.process_extract_holog_chunk(
+        {
+            "ms_name": "main",
+            "data_column": "DATA",
+            "time_smoothing_interval": time_smoothing_interval,
+            "pointing_interpolation_method": "linear",
+            "boresight_calibration": False,
+            "holog_name": "test.holog.zarr",
+            "pnt_mds": {"ant_ea01": pnt_xds},
+            "this_ddi": "ddi_0",
+            "this_map": "map_0",
+            "dic_data": {
+                "scans": [1, 2, 3],
+                "ant_names": ["ea01", "ea02"],
+                "ant_stations": ["N01", "N02"],
+                "map_ant_tuple": (0,),
+                "map_ant_name_tuple": ("ea01",),
+                "ref_ant_per_map_ant_tuple": ((1,),),
+                "sel_state_ids": [],
+                "boresight_state_ids": [],
+                "chan_setup": {"chan_freq": 14.0e9 + 2.0e6 * np.arange(n_chan)},
+                "pol_setup": {"pol": ["RR", "RL", "LR", "LL"]},
+            },
+        },
+        holog_file,
+    )
+    return holog_file.xds
+
+
+@pytest.mark.parametrize("n_per_sample", [None, 2, 4])
+def test_visibilities_and_pointing_have_the_time_of_their_sample(
+    monkeypatch, n_per_sample
+):
+    """A time sample holds the integrations of one scan, and its time and its pointing are their means."""
+    xds = _extract_three_scans(monkeypatch, n_per_sample)
+    time = xds.time.values - START
+    np.testing.assert_allclose(xds.VIS[:, 0, 0], time, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(
+        xds.DIRECTIONAL_COSINES[:, 0] / RATE, time, rtol=0, atol=1e-5
+    )
+    assert time.size == 3 * np.ceil(N_INTEGRATIONS / (n_per_sample or 1))
+    assert np.all(xds.WEIGHT.sum("time") == 3 * N_INTEGRATIONS)
+
+
+def test_beamcut_keeps_all_time_samples_of_a_scan(monkeypatch):
+    """The last time sample of a scan lies at the end of its time range."""
+    xds = _extract_three_scans(monkeypatch)
+    cuts, n_cut = _extract_cuts_from_visibilities(
+        xds, xr.DataTree(), 0, "ant_ea01", "ddi_0"
+    )
+    assert n_cut == 3
+    for cut in cuts.values():
+        assert cut.sizes["time"] == N_INTEGRATIONS
 
 
 def test_drop_moving_time_samples():

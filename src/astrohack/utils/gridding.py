@@ -446,12 +446,11 @@ def _linear_interpolate_under_sample(dest_ax, orig_ax, dest_delta, y_data):
 
     i_dest = 0
     for i_orig, coor in enumerate(orig_ax):
+        i_dest = _get_ordered_axis_index(coor, i_dest, dest_ax, half_int_dest)
+        if i_dest < 0:
+            break
         if coor < dest_ax[i_dest] - half_int_dest:
             continue
-        else:
-            i_dest = _get_ordered_axis_index(coor, i_dest, dest_ax, half_int_dest)
-            if i_dest < 0:
-                break
 
         weights[i_dest] += 1
         for i_data, datum in enumerate(y_data):

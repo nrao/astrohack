@@ -100,3 +100,36 @@ def test_errors_are_the_scatter_of_the_values():
         )
     values, errors = np.moveaxis(np.array(fits), 1, 0)[..., :6]
     np.testing.assert_allclose(errors.mean(axis=0), values.std(axis=0), rtol=0.2)
+
+
+def test_sigma_clip_leaves_out_displaced_panels():
+    """Test two maps with a displaced panel each: the fit must be that without the panel, which keeps its whole phase"""
+    control = [True, True, True, False, False]
+    u, v = np.meshgrid(AXIS, AXIS, indexing="ij")
+    panels = np.array([np.hypot(u - 6, v) < 1, np.hypot(u, v + 8) < 1.5])
+    # The scatter of the second map is larger than the displacement in the first one
+    displacement, scatter = np.array([[0.3, 1.5], [0.02, 0.4]])[..., None, None]
+    noise = np.random.default_rng(1).uniform(-1, 1, panels.shape)
+    phase = PHASE + displacement * panels + scatter * noise
+    phase = np.where(ON_DISH, phase, np.pi * noise)
+    corrected_phase, results = aips_like_phase_fitting(
+        np.stack([AMPLITUDE, AMPLITUDE])[:, None, None],
+        phase[:, None, None],
+        ["I"],
+        FREQ,
+        VLA,
+        AXIS,
+        AXIS,
+        control,
+        "test",
+        sigma_clip=3.5,
+    )
+    for i_map, panel in enumerate(panels):
+        fit = results[f"map_{i_map}"][FREQ[0]]["I"]
+        without_panel = np.where(panel, np.nan, phase[i_map])
+        expected = _fit(AMPLITUDE, without_panel, control)[:2]
+        for key, expected_values in zip(("value", "error"), expected):
+            values = [fit[name][key] for name in aips_par_names]
+            np.testing.assert_allclose(values, expected_values, rtol=1e-9)
+        phase_of_panel = corrected_phase[i_map, 0, 0][panel].mean()
+        np.testing.assert_allclose(phase_of_panel, displacement[i_map], rtol=0.02)

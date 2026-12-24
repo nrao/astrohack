@@ -68,6 +68,11 @@
             "minlength": 5,
             "maxlength": 5
         },
+        "phase_fit_sigma_clip":{
+            "type":["float", "int"],
+            "nullable": true,
+            "min": 1
+        },
         "to_stokes":{
             "type":["boolean"]
         },

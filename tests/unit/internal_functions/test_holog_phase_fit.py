@@ -67,6 +67,7 @@ def test_phase_fit_of_a_cropped_aperture():
             "zernike_n_order": 4,
             "phase_fit_engine": "perturbations",
             "phase_fit_control": [True, False, False, False, False],
+            "phase_fit_sigma_clip": None,
         },
         image_file,
     )

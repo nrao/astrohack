@@ -41,6 +41,7 @@ def aips_like_phase_fitting(
     user_phase_fit_control,
     label,
     samples_per_pixel=1.0,
+    sigma_clip=None,
 ):
     """
     Fit the perturbations of a Cassegrain antenna to the phase of the aperture and remove them
@@ -55,6 +56,8 @@ def aips_like_phase_fitting(
         user_phase_fit_control: Which perturbations to fit, see holog
         label: Data label for messages
         samples_per_pixel: Number of independent samples for each pixel of the aperture, below 1 for a padded beam
+        sigma_clip: Leave out pixels that deviate from the fit by more than this number of standard deviations, None to
+            fit all pixels
 
     Returns:
         The corrected phase, and the fitted parameters with their errors
@@ -80,7 +83,7 @@ def aips_like_phase_fitting(
             raise ValueError(msg)
 
         min_wavelength = clight / freq_axis[0]
-        results, errors, phase_corrected_angle, _, in_rms, out_rms = (
+        results, errors, phase_corrected_angle, _, in_rms, out_rms, left_out = (
             _aips_phase_fitting_block(
                 pol_indexes=pol_indexes,
                 wavelength=min_wavelength,
@@ -90,6 +93,7 @@ def aips_like_phase_fitting(
                 amplitude_image=amplitude,
                 phase_image=phase,
                 samples_per_pixel=samples_per_pixel,
+                sigma_clip=sigma_clip,
                 pointing_offset=phase_fit_control[0],
                 focus_xy_offsets=phase_fit_control[1],
                 focus_z_offset=phase_fit_control[2],
@@ -97,6 +101,11 @@ def aips_like_phase_fitting(
                 cassegrain_offset=phase_fit_control[4],
             )
         )
+
+        if sigma_clip is not None:
+            logger.info(
+                f"{label}: The phase fit leaves out {100 * left_out:.1f} % of the pixels on the dish"
+            )
 
         not_separate = np.any(np.isnan(errors), axis=(0, 1, 2)) & ~_build_ignored_array(
             *phase_fit_control
@@ -240,6 +249,7 @@ def _aips_phase_fitting_block(
     amplitude_image,
     phase_image,
     samples_per_pixel,
+    sigma_clip,
     pointing_offset,
     focus_xy_offsets,
     focus_z_offset,
@@ -284,6 +294,7 @@ def _aips_phase_fitting_block(
         amplitude_image: Grading amplitude map
         phase_image: Grading phase map
         samples_per_pixel: Number of independent samples for each pixel of the maps
+        sigma_clip: Largest deviation from the fit of a pixel used in it, in standard deviations, None to use all pixels
         pointing_offset: enable phase slope (pointing offset)
         focus_xy_offsets: enable subreflector offset model
         focus_z_offset: enable subreflector focus (z) model
@@ -298,20 +309,8 @@ def _aips_phase_fitting_block(
         phase_model: Phase model used for the correction
         in_rms: Phase RMS before fitting
         out_rms: Phase RMS after fitting
+        left_out: Fraction of the pixels on the dish that the fit leaves out
     """
-    matrix, vector, sum_of_squares, n_pixels = _build_design_matrix_block(
-        pol_indexes,
-        telescope.inner_radial_limit,
-        telescope.diameter / 2,
-        u_axis,
-        v_axis,
-        phase_image,
-        amplitude_image,
-        telescope.magnification,
-        telescope.surp_slope,
-        telescope.focus,
-    )
-
     ignored = _build_ignored_array(
         pointing_offset,
         focus_xy_offsets,
@@ -319,27 +318,61 @@ def _aips_phase_fitting_block(
         subreflector_tilt,
         cassegrain_offset,
     )
-    matrix, vector = _ignore_non_fitted_block(ignored, matrix, vector)
+    radius = np.sqrt(u_axis[:, None] ** 2 + v_axis**2)
+    on_dish = (radius >= telescope.inner_radial_limit) & (
+        radius <= telescope.diameter / 2
+    )
 
-    # #   compute the least squares solution.
-    results, variances = solve_normal_equations(
-        matrix, vector, sum_of_squares, n_pixels * samples_per_pixel
-    )
+    fitted_phase = phase_image
+    while True:
+        matrix, vector, sum_of_squares, n_pixels = _build_design_matrix_block(
+            pol_indexes,
+            telescope.inner_radial_limit,
+            telescope.diameter / 2,
+            u_axis,
+            v_axis,
+            fitted_phase,
+            amplitude_image,
+            telescope.magnification,
+            telescope.surp_slope,
+            telescope.focus,
+        )
+        matrix, vector = _ignore_non_fitted_block(ignored, matrix, vector)
+
+        # #   compute the least squares solution.
+        results, variances = solve_normal_equations(
+            matrix, vector, sum_of_squares, n_pixels * samples_per_pixel
+        )
+        #
+        # Reconstruct full output for ignored parameters
+        results, variances = _reconstruct_full_results_block(
+            results, variances, ignored
+        )
+        #
+        # apply the correction.
+        corrected_phase, phase_model = _correct_phase_block(
+            pol_indexes,
+            phase_image,
+            u_axis,
+            v_axis,
+            results,
+            telescope.magnification,
+            telescope.focus,
+            telescope.surp_slope,
+        )
+        if sigma_clip is None:
+            break
+        #
+        # leave out the outliers and fit again, until there are no new ones. A pixel that is left out stays out, because
+        # the selection of pixels can otherwise alternate for ever.
+        deviation = np.abs(phase_image - phase_model)
+        # standard deviation from the median, which outliers hardly change, with the factor of a normal distribution.
+        sigma = 1.4826 * np.nanmedian(deviation[..., on_dish], axis=-1)
+        outliers = on_dish & (deviation > sigma_clip * sigma[..., None, None])
+        if np.all(np.isnan(fitted_phase[outliers])):
+            break
+        fitted_phase = np.where(outliers, np.nan, fitted_phase)
     #
-    # Reconstruct full output for ignored parameters
-    results, variances = _reconstruct_full_results_block(results, variances, ignored)
-    #
-    # apply the correction.
-    corrected_phase, phase_model = _correct_phase_block(
-        pol_indexes,
-        phase_image,
-        u_axis,
-        v_axis,
-        results,
-        telescope.magnification,
-        telescope.focus,
-        telescope.surp_slope,
-    )
     # get RMSes before and after the fit
     in_rms = _compute_phase_rms_block(phase_image)
     out_rms = _compute_phase_rms_block(corrected_phase)
@@ -349,9 +382,10 @@ def _aips_phase_fitting_block(
     errors = _internal_to_external_parameters_block(
         np.sqrt(variances), wavelength, telescope
     )
+    left_out = 1 - np.mean(n_pixels) / np.sum(on_dish)
     #
     # return results, errors, corrected_phase, phase_model,
-    return results, errors, corrected_phase, phase_model, in_rms, out_rms
+    return results, errors, corrected_phase, phase_model, in_rms, out_rms, left_out
 
 
 def _internal_to_external_parameters(parameters, wavelength, telescope):

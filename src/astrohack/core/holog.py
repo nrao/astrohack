@@ -215,6 +215,9 @@ def process_holog_chunk(holog_chunk_params: dict, output_mds: AstrohackImageFile
                     v_prime,
                     holog_chunk_params["phase_fit_control"],
                     label,
+                    samples_per_pixel=beam_grid[0, 0, 0].size
+                    / aperture_grid[0, 0, 0].size,
+                    sigma_clip=holog_chunk_params["phase_fit_sigma_clip"],
                 )
             elif phase_fit_engine == "zernike":
                 if zernike_n_order > 4:

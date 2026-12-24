@@ -26,7 +26,8 @@ def holog(
     ddi: str | int | list[int] = "all",
     zernike_n_order: int = 4,
     phase_fit_engine: str = "perturbations",
-    phase_fit_control: list[bool] | tuple[bool] = (True, True, True, True, True),
+    phase_fit_control: list[bool] | tuple[bool] = (True, True, True, False, False),
+    phase_fit_sigma_clip: float | None = None,
     to_stokes: bool = True,
     overwrite: bool = False,
     parallel: bool = False,
@@ -108,10 +109,21 @@ def holog(
         - [0]: pointing offset;
         - [1]: focus xy offsets;
         - [2]: focus z offset;
-        - [3]: subreflector tilt (off by default except for VLA and VLBA)
+        - [3]: subreflector tilt (only for VLA and VLBA)
         - [4]: cassegrain offset
 
+        The default is to fit the first three. The phase patterns of a subreflector tilt and of a cassegrain offset are \
+        combinations of the patterns of a pointing offset and an xy focus offset. Fitting them as well does not change \
+        the corrected phase, and leaves all four without separate values and errors.
+
     :type phase_fit_control: bool array, optional
+
+    :param phase_fit_sigma_clip: Leave pixels out of the phase fit when they deviate from it by more than this number of \
+    standard deviations, and fit again until there are no new ones. The standard deviation comes from the median of all \
+    deviations on the dish. Use this when some panels are far off. The fit otherwise takes a part of their deviation as \
+    pointing and focus offsets, and removes it from the corrected phase. A usual value is 3.5. Only used for far-field \
+    data and when phase_fit_engine is "perturbations". Defaults to None, which fits all pixels.
+    :type phase_fit_sigma_clip: float, optional
 
     :param to_stokes: Dictates whether polarization is computed according to stokes values., defaults to True
     :type to_stokes: bool, optional

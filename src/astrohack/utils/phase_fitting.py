@@ -552,14 +552,13 @@ def _build_design_matrix_block(
     ntime = amplitude_image.shape[0]
     nchan = amplitude_image.shape[1]
     npols = len(pols)
-    ipol = 0
 
     matrix = np.zeros((ntime, nchan, npols, NPAR, NPAR))
     vector = np.zeros((ntime, nchan, npols, NPAR))
 
     for time in range(ntime):
         for chan in range(nchan):
-            for pol in pols:
+            for ipol, pol in enumerate(pols):
                 for i_u, u_val in enumerate(u_axis):
                     for i_v, v_val in enumerate(v_axis):
                         if np.sqrt(u_val**2 + v_val**2) > ourad:
@@ -651,8 +650,6 @@ def _build_design_matrix_block(
                         matrix[time, chan, ipol, 8, 8] += x_cass * x_cass * weight
                         matrix[time, chan, ipol, 8, 9] += x_cass * y_cass * weight
                         matrix[time, chan, ipol, 9, 9] += y_cass * y_cass * weight
-
-                ipol += 1
 
     return matrix, vector
 
@@ -770,13 +767,12 @@ def _correct_phase_block(
     """
     ntime = phase_image.shape[0]
     nchan = phase_image.shape[1]
-    ipol = 0
     phase_model = np.zeros_like(phase_image)
     corrected_phase = phase_image.copy()
 
     for time in range(ntime):
         for chan in range(nchan):
-            for pol in pols:
+            for ipol, pol in enumerate(pols):
                 (
                     phase_offset,
                     x_pnt_off,
@@ -824,7 +820,6 @@ def _correct_phase_block(
                                 phase_wrapping_jit(phase - corr)
                             )
                             phase_model[time, chan, pol, i_u, i_v] = corr
-                ipol += 1
     return corrected_phase, phase_model
 
 

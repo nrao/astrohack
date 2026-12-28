@@ -1,3 +1,156 @@
+# v1.3.0
+
+## General
+
+- CI & CD Changes
+
+  - pre-commit use formalized.
+
+  - Removed installation of gcc 14 on Linux tests as it is no longer
+    needed.
+	
+  - Added a hook to heck for changed dependencies.
+
+- AGENT.md Changes
+
+  - Added rules about how pre-commit should be run.
+
+  - Added rule against package root imports.
+
+- Documentation
+
+  - Added a development guide page that is linked in the README in a new
+  development section.
+
+  - Added a bug report form.
+
+- Zarr version 3
+
+  - Astrohack now uses Zarr version 3 as the default format for output
+    files.
+	
+  - Zarr version 2 files produced by previous versions may be read but
+    the Zarr 3 files created by this new version will not be readable
+    by previous astrohack versions.
+	
+  - Updated all telescope files to Zarr version 3.
+	
+- MS v2 backend
+
+  - Astrohack now uses Arcae to access data in MS v2s.
+
+  - Hence the dependency on casacoretables is being dropped.
+
+  - Arcae is the MS v2 backend being used by Xradio and is installed
+    via a dependency of Xradio.
+	
+- Deprecation changes
+
+  - Replaced deprecated Scipy distance matrix calculation with the new
+    method from Scipy.
+	
+  - Replaced deprecated DataTree.ds with DataTree.dataset
+	
+- Graphs
+
+  - Graph building functions now produce a genealogy that can be used
+    to trace parents.
+
+
+	
+## Holography
+
+- `extract_holog`
+
+  - Fixed a bug in the averaging of multiple baselines. Previously
+    there was no real averaging, only the last baseline on the list
+    was used, now a proper averaging of the baselines is done.
+	
+  - Fixed the normalization of data interpolated in time using
+    Gaussian interpolation.
+
+- `holog`
+
+  - Fixed some corner cases in phase fitting and the exporting of
+    phase fitting results.
+	
+  - `holog` now fetches the first mapping of the data, even if it is
+    not map_0.
+	
+  - AIPS like phase fitting now correctly deals with apertures with
+    multiple channels.
+	
+  - Fixed the averaging of channel axes that were not in ascending
+    order.
+	
+  - Data with zero weight is now excluded from being gridded when
+    using Scipy griddata.
+
+- `panel`
+
+  - The threshold for the panel screw map now also applies to the list
+    of screw corrections.
+	
+  - Added a new combined threshold that is triggered when a panel has
+    small corrections that sum up to a larger significant value.
+	
+  - .panel.zarr files now contain screw adjustments.
+
+  - Added a list of undesirable panels for the VLA, so that they are
+    not included in the filtered list of panel screw adjustments. These
+    panels are the ones on the edge of the dish and those under the
+    arms of legs of the secondary.
+	
+  -
+	
+- Plotting
+
+  - Aperture plots now have a Z label.
+
+  - Separated beam and aperture maps into two classes, phase like and
+    amplitude like, for which the colormaps be chosen independently.
+	
+
+- `holography-reduction-pipeline`
+
+  - Deviation limits and unit are now available as parameters.
+
+  - Now offering the choice of different colormaps for amplitude and
+    phase like maps.
+	
+  - Added control over the thresholds for screw corrections.
+
+  - spwmap resolution is now only performed when using the holography
+    pipeline.
+	
+- Ray-traced aperture simulator.
+
+  - Ported CASA's BeamCalc aperture Ray tracer to astrohack.
+
+
+## Antenna position corrections
+
+- `locit`
+
+  - Dask changed how some pointers are passed when passing data so
+    that the parent pointer in data trees is now broken. This broke how
+    locit worked which is now fixed.
+	
+  - The Numpy least square fitter was not producing the correct errors
+    as it was being passed the combined matrix rather than the matrix
+    with all samples independently.
+
+- `baseline-reduction-pipeline`
+
+  - Implemented list of ranked calibrators to be chosen automatically
+    by the pipeline if user does not choose a fringe fit calibrator.
+	
+  - Now produces an export compatible with VLA's weblog.
+
+  - Added a function to pull the actual refant used in the phase cal
+    table creation; Made antenna phase plots more robust to missing
+    data; split the corrected phase plots into SPWs.
+
 # v1.2.0
 
 ## General

@@ -219,6 +219,7 @@ def process_extract_holog_chunk(
     pointing_interpolation_method = extract_holog_params[
         "pointing_interpolation_method"
     ]
+    settling_time = extract_holog_params["settling_time"]
     holog_name = extract_holog_params["holog_name"]
 
     pnt_mds = extract_holog_params["pnt_mds"]
@@ -360,6 +361,15 @@ def process_extract_holog_chunk(
         pnt_mds,
         gen_info["telescope name"],
         chan_freq,
+    )
+    _drop_unsettled_time_samples(
+        used_samples_dict,
+        map_ant_tuple,
+        map_ant_name_list,
+        time_vis,
+        time_interval,
+        pnt_mds,
+        settling_time,
     )
 
     grid_params = {}
@@ -880,14 +890,18 @@ def _extract_pointing_chunk(
             y_data.append(pnt_xds[key].values)
         pnt_time = pnt_xds.time.values
 
-        resample_pnt = grid_1d_data(
-            integration_times,
-            pnt_time,
-            y_data,
-            pointing_interpolation_method,
-            f"{antenna.split(undscr)[1]} pointing data",
-            "visibility times",
-        )
+        if "INTERVAL" in pnt_xds:
+            nearest = _get_nearest(integration_times, pnt_time)
+            resample_pnt = np.array(y_data)[:, nearest]
+        else:
+            resample_pnt = grid_1d_data(
+                integration_times,
+                pnt_time,
+                y_data,
+                pointing_interpolation_method,
+                f"{antenna.split(undscr)[1]} pointing data",
+                "visibility times",
+            )
 
         resample_pnt = (
             np.add.reduceat(resample_pnt, first, axis=1) / n_integrations[:, None]
@@ -959,6 +973,51 @@ def _drop_moving_time_samples(
                 f"{ant_name}: dropping {n_dropped} time samples during which the pointing moves by more than lambda/D"
             )
         used_samples_dict[ant_id] = used_samples_dict[ant_id] & ~moving
+
+
+def _get_nearest(times, pnt_time):
+    return np.searchsorted((pnt_time[1:] + pnt_time[:-1]) / 2, times)
+
+
+def _drop_unsettled_time_samples(
+    used_samples_dict,
+    map_ant_tuple,
+    map_ant_name_list,
+    time_vis,
+    time_interval,
+    pnt_mds,
+    settling_time,
+):
+    """Drop the time samples during which an antenna goes to a raster point or settles there
+
+    This is only for antennas whose pointing data have the interval that each position is held. A sample is kept if it
+    is inside one of these intervals, without the first settling_time of the interval.
+
+    Args:
+        used_samples_dict (dict): valid time samples per mapping antenna id, updated in place
+        map_ant_tuple (tuple): mapping antenna ids
+        map_ant_name_list (list): mapping antenna names, in the order of map_ant_tuple
+        time_vis (numpy.ndarray): centers of the time samples [s]
+        time_interval (float): length of the time samples [s]
+        pnt_mds (dict): pointing datasets per antenna name
+        settling_time (float): time that the antennas need to settle at a raster point [s]
+    """
+    rounding = 1e-3
+    for ant_id, ant_name in zip(map_ant_tuple, map_ant_name_list):
+        pnt_xds = pnt_mds[ant_name]
+        if "INTERVAL" not in pnt_xds:
+            continue
+        nearest = _get_nearest(time_vis, pnt_xds.time.values)
+        half_hold = pnt_xds["INTERVAL"].values[nearest] / 2
+        start = time_vis - time_interval / 2 - pnt_xds.time.values[nearest]
+        settled = (start > settling_time - half_hold - rounding) & (
+            start + time_interval < half_hold + rounding
+        )
+        n_dropped = np.sum(used_samples_dict[ant_id] & ~settled)
+        logger.info(
+            f"{ant_name}: dropping {n_dropped} time samples during which the antenna moves or settles"
+        )
+        used_samples_dict[ant_id] = used_samples_dict[ant_id] & settled
 
 
 def _get_general_summary(ms_name, field_ids):

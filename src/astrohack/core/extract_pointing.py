@@ -3,6 +3,9 @@ import os
 import numpy as np
 import toolviper.utils.logger as logger
 import xarray as xr
+from astropy import units
+from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.time import Time
 from numba import njit
 from numba.core import types
 from numba.typed import Dict
@@ -15,7 +18,7 @@ from astrohack.utils.algorithms import (
     data_statistics,
 )
 from astrohack.utils.constants import njit_caching
-from astrohack.utils.conversion import convert_dict_from_numba
+from astrohack.utils.conversion import casa_time_to_mjd, convert_dict_from_numba
 from astrohack.utils.text import undscr
 from astrohack.utils.tools import get_valid_state_ids
 
@@ -59,6 +62,7 @@ def extract_pointing_preprocessing(input_params):
     time = ctb.getcol("TIME")
     ddi = ctb.getcol("DATA_DESC_ID")
     state_ids = ctb.getcol("STATE_ID")
+    field_ids = ctb.getcol("FIELD_ID")
     ctb.close()
 
     # Get state ids where holography is done
@@ -85,6 +89,16 @@ def extract_pointing_preprocessing(input_params):
 
     mapping_state_ids = np.array(mapping_state_ids)
 
+    mapping_fields = np.unique(field_ids[np.isin(state_ids, mapping_state_ids)])
+    ctb = ctables.table(
+        os.path.join(ms_name, "FIELD"),
+        readonly=True,
+        lockoptions={"option": "usernoread"},
+        ack=False,
+    )
+    phase_centers = ctb.getcol("PHASE_DIR")[mapping_fields, 0, :]
+    ctb.close()
+
     # For each ddi get holography scan start and end times:
     scan_time_dict = _extract_scan_time_dict(
         time, scan_ids, state_ids, ddi, mapping_state_ids
@@ -101,6 +115,8 @@ def extract_pointing_preprocessing(input_params):
         "antenna_ids": antenna_ids,
         "antenna_stations": antenna_stations,
         "telescope_name": telescope_name,
+        "phase_centers": phase_centers,
+        "integration_time": np.median(np.diff(np.unique(time))),
     }
 
     ant_dist_matrix = compute_antenna_baseline_distance_matrix_dict(
@@ -145,8 +161,8 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
     )
 
     tb = ctables.taql(
-        "select DIRECTION, TIME, TARGET, ENCODER, ANTENNA_ID, POINTING_OFFSET from $table_obj WHERE ANTENNA_ID == %s"
-        % ant_id
+        "select DIRECTION, TIME, INTERVAL, TARGET, ENCODER, ANTENNA_ID, POINTING_OFFSET from $table_obj WHERE "
+        "ANTENNA_ID == %s" % ant_id
     )
     # NB: Add check if directions reference frame is Azimuth Elevation (AZELGEO)
     try:
@@ -154,6 +170,7 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
         target = tb.getcol("TARGET")
         encoder = tb.getcol("ENCODER")
         direction_time = tb.getcol("TIME")
+        interval = tb.getcol("INTERVAL")
         pointing_offset = tb.getcol("POINTING_OFFSET")
 
         direction = direction[:, 0, :]
@@ -168,6 +185,16 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
     table_obj.close()
 
     _evaluate_time_sampling(direction_time, ant_name)
+
+    offsets_only = not np.any(target) and np.allclose(
+        direction, pointing_offset, rtol=0, atol=1e-12
+    )
+    if offsets_only:
+        direction, target = _compute_directions_from_offsets(
+            pointing_offset, direction_time, ant_pos, pnt_params["phase_centers"]
+        )
+        if not np.any(encoder):
+            encoder = direction
 
     pnt_xds = xr.Dataset()
     coords = {"time": direction_time}
@@ -188,6 +215,10 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
     # POINTING_OFFSET: The a priori pointing corrections applied by the telescope in pointing to the DIRECTION position,
     # optionally expressed as polynomial coefficients.
     pnt_xds["POINTING_OFFSET"] = xr.DataArray(pointing_offset, dims=("time", "az_el"))
+
+    # Without online pointing data there is one row per raster point: INTERVAL is the time that the antenna stays there
+    if offsets_only and np.median(interval) > pnt_params["integration_time"]:
+        pnt_xds["INTERVAL"] = xr.DataArray(interval, dims="time")
 
     # Calculate directional cosines (l,m) which are used as the gridding locations.
     # See equations 8,9 in https://library.nrao.edu/public/memos/evla/EVLAM_212.pdf.
@@ -290,6 +321,38 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
     }
 
     output_mds.add_node(pnt_xds, [ant_key])
+
+
+def _compute_directions_from_offsets(pointing_offset, pnt_time, ant_pos, phase_centers):
+    """Compute the directions of the antenna and of the source when the pointing data have only the offsets
+
+    VLA measurement sets imported without the online pointing data have the offsets in DIRECTION and zeros in TARGET.
+    The azimuth offset is an angle on the sky at the elevation of the source.
+
+    Args:
+        pointing_offset (numpy.ndarray): azimuth and elevation offsets (time, 2) [rad]
+        pnt_time (numpy.ndarray): times of the pointing data [s]
+        ant_pos (list): geocentric position of the antenna [m]
+        phase_centers (numpy.ndarray): right ascension and declination of the mapping fields (field, 2) [rad]
+
+    Returns:
+        numpy.ndarray, numpy.ndarray: azimuth and elevation (time, 2) of the antenna and of the source [rad]
+    """
+    if len(phase_centers) != 1:
+        msg = "The pointing data have only offsets, which needs a single mapping field."
+        logger.error(msg)
+        raise RuntimeError(msg)
+
+    source = SkyCoord(*phase_centers[0], unit=units.rad, frame="fk5").transform_to(
+        AltAz(
+            location=EarthLocation.from_geocentric(*ant_pos, unit=units.m),
+            obstime=Time(casa_time_to_mjd(pnt_time), format="mjd", scale="utc"),
+        )
+    )
+    target = np.stack([source.az.rad, source.alt.rad], axis=1)
+    direction = target + pointing_offset
+    direction[:, 0] = target[:, 0] + pointing_offset[:, 0] / np.cos(target[:, 1])
+    return direction, target
 
 
 def _extract_scan_time_dict(time, scan_ids, state_ids, ddi_ids, mapping_state_ids):

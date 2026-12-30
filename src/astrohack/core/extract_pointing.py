@@ -16,6 +16,7 @@ from astrohack.io.point_mds import AstrohackPointFile
 from astrohack.utils.algorithms import (
     compute_antenna_baseline_distance_matrix_dict,
     data_statistics,
+    encoders_follow_offsets,
 )
 from astrohack.utils.constants import njit_caching
 from astrohack.utils.conversion import casa_time_to_mjd, convert_dict_from_numba
@@ -186,10 +187,12 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
 
     _evaluate_time_sampling(direction_time, ant_name)
 
-    offsets_only = not np.any(target) and np.allclose(
-        direction, pointing_offset, rtol=0, atol=1e-12
-    )
+    offsets_only = not np.any(target)
     if offsets_only:
+        if np.any(encoder) and not encoders_follow_offsets(
+            direction_time, encoder, pointing_offset
+        ):
+            pointing_offset = np.zeros_like(pointing_offset)
         direction, target = _compute_directions_from_offsets(
             pointing_offset, direction_time, ant_pos, pnt_params["phase_centers"]
         )
@@ -326,7 +329,8 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
 def _compute_directions_from_offsets(pointing_offset, pnt_time, ant_pos, phase_centers):
     """Compute the directions of the antenna and of the source when the pointing data have only the offsets
 
-    VLA measurement sets imported without the online pointing data have the offsets in DIRECTION and zeros in TARGET.
+    VLA measurement sets imported without the online pointing data have zeros in TARGET. DIRECTION is the offsets, or the
+    offsets with an error of several arcmin.
     The azimuth offset is an angle on the sky at the elevation of the source.
 
     Args:

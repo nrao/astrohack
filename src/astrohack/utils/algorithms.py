@@ -618,3 +618,32 @@ def compute_antenna_baseline_distance_matrix_dict(ant_pos, ant_names):
         columns=pos_df.index,
     )
     return dist_mat_df.to_dict(orient="index")
+
+
+def encoders_follow_offsets(time, encoder, pointing_offset):
+    """Find if an antenna makes the raster that the pointing table has for it
+
+    The pointing table of a VLA raster without online pointing data can have the offsets of the raster for all antennas,
+    also for those that track the source. The motion of the source is removed with a polynomial in time.
+
+    Args:
+        time (numpy.ndarray): times of the pointing data [s]
+        encoder (numpy.ndarray): azimuth and elevation of the encoders (time, 2) [rad]
+        pointing_offset (numpy.ndarray): azimuth and elevation offsets on the sky (time, 2) [rad]
+
+    Returns:
+        bool: True if the encoders follow the offsets
+    """
+    used = np.any(pointing_offset != 0, axis=1)
+    if not np.any(used):
+        return False
+    time, offset = time[used], pointing_offset[used]
+    position = np.unwrap(encoder[used], axis=0)
+    position[:, 0] = (position[:, 0] - position[:, 0].mean()) * np.cos(position[:, 1])
+
+    smooth = np.vander((time - time.mean()) / max(np.ptp(time), 1), 6)
+    position, offset = (
+        values - smooth @ np.linalg.lstsq(smooth, values, rcond=None)[0]
+        for values in (position, offset)
+    )
+    return bool(np.sum(position * offset) > np.sum(offset**2) / 2)

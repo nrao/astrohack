@@ -99,6 +99,32 @@ def test_offsets_without_source_position_give_a_square_raster(monkeypatch):
     np.testing.assert_array_equal(xds["INTERVAL"], HOLD)
 
 
+def test_encoders_show_which_antennas_move(monkeypatch):
+    """The offsets of the raster can be in the table of a tracking antenna, and DIRECTION can have an error."""
+    x, y = np.meshgrid(*[np.linspace(-59, 59, 9) * ARCMIN] * 2)
+    offset = np.stack([x.ravel(), y.ravel()], axis=1)
+    time = START + HOLD * np.arange(len(offset))
+    expected = _extract_pointing(monkeypatch, time, offset)
+    for encoder, raster in (
+        (expected["DIRECTION"].values, offset),
+        (expected["TARGET"].values, 0 * offset),
+    ):
+        xds = _extract_pointing(
+            monkeypatch,
+            time,
+            offset,
+            DIRECTION=(offset + [5 * ARCMIN, 0])[:, None, :],
+            ENCODER=encoder + 10 * ARCMIN,
+        )
+        np.testing.assert_array_equal(xds["POINTING_OFFSET"], raster)
+        np.testing.assert_allclose(
+            xds["DIRECTIONAL_COSINES"],
+            expected["DIRECTIONAL_COSINES"] if raster.any() else raster,
+            rtol=0,
+            atol=1e-12,
+        )
+
+
 def test_online_pointing_data_are_not_changed(monkeypatch):
     """Pointing data that have the source position are used as they are."""
     time = START + 0.1 * np.arange(4)

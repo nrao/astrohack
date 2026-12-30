@@ -16,6 +16,10 @@ from astrohack.utils.constants import clight, njit_caching, pol_str, twopi
 from astrohack.utils.conversion import casa_time_to_mjd
 from astrohack.utils.gridding import grid_1d_data
 from astrohack.utils.imaging import calculate_parallactic_angle_chunk
+from astrohack.utils.on_axis_normalization import (
+    normalize_on_axis,
+    read_on_axis_dwells,
+)
 from astrohack.utils.text import create_dataset_label, undscr
 from astrohack.utils.tools import get_valid_state_ids
 
@@ -302,6 +306,27 @@ def process_extract_holog_chunk(
             ant_names,
         )
     table_obj.close()
+
+    if extract_holog_params["on_axis_normalization"]:
+        dwells = read_on_axis_dwells(
+            ms_name,
+            data_column,
+            ddi_id,
+            field_ids[0],
+            map_ant_tuple,
+            sorted(set().union(*ref_ant_per_map_ant_tuple)),
+        )
+        vis_data, flag = normalize_on_axis(
+            vis_data,
+            flag,
+            ant1,
+            ant2,
+            time_vis_row,
+            dwells,
+            map_ant_tuple,
+            ref_ant_per_map_ant_tuple,
+            pol,
+        )
 
     map_ref_dict = _get_map_ref_dict(
         map_ant_tuple, ref_ant_per_map_ant_tuple, ant_names, ant_stations

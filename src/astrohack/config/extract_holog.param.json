@@ -54,6 +54,9 @@
         "boresight_calibration":{
             "type":["boolean"]
         },
+        "on_axis_normalization": {
+            "type": ["boolean"]
+        },
         "parallel":{
             "type":["boolean"]
         },

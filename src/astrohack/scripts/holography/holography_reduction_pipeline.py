@@ -224,6 +224,15 @@ def parse(pipeline_type: str, stages: list):
         ),
     )
 
+    parser.add_argument(
+        "--on-axis-normalization",
+        action="store_true",
+        help=(
+            "Normalize the four correlations of each baseline with its on-axis visibilities, for beams in full "
+            "polarization. Needs calibrated cross hands."
+        ),
+    )
+
     return vars(parser.parse_args())
 
 

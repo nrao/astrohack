@@ -45,6 +45,7 @@ The pipeline has been written with a simple command line interface that expects 
                                          [--products {panels,beam-model,all}] [--max-radial-order MAX_RADIAL_ORDER]
                                          [--band BAND] [--label LABEL]
                                          [--calibrate-cross-hands]
+                                         [--on-axis-normalization]
                                          filename [refant]
 
     Holography reduction pipeline
@@ -137,6 +138,9 @@ The pipeline has been written with a simple command line interface that expects 
                             Calibrate all four correlations: flag the data, use models of the calibrators and the prior
                             calibrations, and solve for the leakages with 3C147 and for the phase between the hands with
                             3C138 or 3C286. For circular feeds up to 5 GHz.
+      --on-axis-normalization
+                            Normalize the four correlations of each baseline with its on-axis visibilities, for beams in
+                            full polarization. Needs calibrated cross hands.
 
 Calibration stage
 #################

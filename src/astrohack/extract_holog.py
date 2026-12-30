@@ -32,6 +32,7 @@ def extract_holog(
     pointing_interpolation_method: str = "linear",
     settling_time: float | int = 3.0,
     boresight_calibration: bool = True,
+    on_axis_normalization: bool = False,
     parallel: bool = False,
     overwrite: bool = False,
     append: bool = False,
@@ -101,6 +102,12 @@ def extract_holog(
     boresight (REFERENCE) dwells of the map, interpolated in time, before the baselines are averaged. Data without \
     such dwells, such as VLA data, are not changed. Defaults to True.
     :type boresight_calibration: bool, optional
+
+    :param on_axis_normalization: Normalize the matrix of the four correlations of each baseline with the on-axis \
+    visibilities of the same baseline, before the baselines are averaged. The result is J(0)^-1 J(l, m) of the mapping \
+    antenna. The on-axis visibilities come from the CALIBRATE_PHASE scans of the source of the map, interpolated in \
+    time. The cross hands must be calibrated. Defaults to False.
+    :type on_axis_normalization: bool, optional
 
     :param parallel: Boolean for whether to process in parallel, defaults to False.
     :type parallel: bool, optional

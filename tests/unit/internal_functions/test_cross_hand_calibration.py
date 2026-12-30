@@ -2,6 +2,7 @@ import numpy as np
 
 from astrohack.utils.cross_hand_calibration import (
     center_leakages,
+    edge_channels,
     identify_standard,
     linear_polarization,
 )
@@ -39,3 +40,9 @@ def test_polarization_of_the_standards():
     q, u = linear_polarization("3C286", 2.95e9, 2014.4)
     np.testing.assert_allclose(np.hypot(q, u), 0.108)
     np.testing.assert_allclose(np.degrees(np.arctan2(u, q)) / 2, 33)
+
+
+def test_edge_channels():
+    assert edge_channels({2: 64, 3: 8}, 3) == ["2:0;1;2;62;63", "3:0;1;2;6;7"]
+    assert edge_channels({2: 64}, 1) == ["2:0"]
+    assert edge_channels({2: 64}, 0) == []

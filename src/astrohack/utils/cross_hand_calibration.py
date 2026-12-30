@@ -126,6 +126,15 @@ def _center_leakage_table(caltable):
     table.close()
 
 
+def edge_channels(n_channel, quack):
+    """Selections of the channels outside of quack to n_channel - quack, which get no calibration"""
+    outside = {
+        spw: [str(c) for c in range(n) if not quack <= c <= n - quack]
+        for spw, n in n_channel.items()
+    }
+    return [f"{spw}:{';'.join(c)}" for spw, c in outside.items() if c]
+
+
 def _fetch_calibrators(param_dict):
     """Fields, scans and windows for the calibration of the four correlations"""
     import casatools
@@ -145,6 +154,9 @@ def _fetch_calibrators(param_dict):
     calibrators = {
         "field_names": names,
         "frequencies": {spw: float(np.mean(msmd.chanfreqs(spw))) for spw in spws},
+        "edge_channels": edge_channels(
+            {spw: msmd.nchan(spw) for spw in spws}, param_dict["quack_nchan"]
+        ),
         "band": re.match(r"EVLA_(\w+)#", msmd.namesforspws(spws[0])[0])[1],
         "year": 1858.88 + msmd.timesforscan(scans[0])[0] / 86400 / 365.25,
         "unpolarized_scans": [s for s in scans if names[fields[s]] == "3C147"],
@@ -175,12 +187,14 @@ def prepare_cross_hand_calibration(param_dict: dict, msger: MessageBoard):
     calibration_scans = param_dict["calibration_scans"]
     mapping_scans = param_dict["holography_scans"]
 
+    # The calibration is applied to the channels between the edges only, the others would keep their raw values.
     # flagdata is more than ten times slower if tfcrop is in the same call as other modes. The automatic flags of the
     # mapping scans use only the frequency axis, since the beam changes with time
     for commands in (
         [
             "mode='shadow'",
             "mode='clip' clipzeros=True",
+            *(f"mode='manual' spw='{spw}'" for spw in calibrators["edge_channels"]),
             f"mode='quack' quackinterval=4.0 scan='{calibration_scans}'",
         ],
         [

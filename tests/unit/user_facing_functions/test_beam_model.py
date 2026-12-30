@@ -158,3 +158,25 @@ def test_frequency_rows(tmp_path):
     np.testing.assert_allclose(model_xds.frequency, expected)
     for i_freq in range(4):
         assert _beam_error(model_xds, beam, i_freq) < 3.0e-3
+
+
+def test_noisy_antenna_is_left_out(tmp_path, monkeypatch):
+    """Interference in one DDI of one of three antennas"""
+    monkeypatch.setitem(OFFSETS, "ant_ea03", [1.0e-4, 1.0e-4])
+    holog = str(tmp_path / "noisy.holog.zarr")
+    beam = _true_beam()
+    _write_holog(holog, beam, noise=1.0e-3, reach=0.022)
+    vis = zarr.open_group(f"{holog}/ant_ea03/ddi_1/map_0", mode="r+")["VIS"]
+    rng = np.random.default_rng(3)
+    vis[:] = vis[:] + rng.normal(scale=0.05, size=vis.shape)
+
+    arm_xdt = beam_model(holog, max_radial_order=ORDER, label="noisy")
+
+    model_xds = arm_xdt["evla_holography_noisy_mean"].dataset
+    assert model_xds.attrs["provenance"]["antennas_of_each_frequency"] == [
+        ["ea01", "ea02", "ea03"],
+        ["ea01", "ea02"],
+    ]
+    assert arm_xdt["evla_holography_noisy_ea03"].sizes["frequency"] == 1
+    for i_freq in range(2):
+        assert _beam_error(model_xds, beam, i_freq) < 2.0e-3

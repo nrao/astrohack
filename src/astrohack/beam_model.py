@@ -22,6 +22,7 @@ def beam_model(
     max_radial_order: int = 10,
     max_condition: float | int = 50.0,
     chan_group: int = 4,
+    row_width: float | int | None = None,
     band: str | None = None,
     label: str | None = None,
     antenna_models: bool = True,
@@ -52,6 +53,10 @@ def beam_model(
 
     :param chan_group: Number of channels to average before the fit, defaults to 4.
     :type chan_group: int, optional
+
+    :param row_width: Width in Hz of the frequency rows of the models, defaults to one row for each DDI. A row has at \
+    least one group of channels, and its frequency is the weighted mean of its data.
+    :type row_width: float, optional
 
     :param band: Receiver band, for example S, for the attributes and the names of the models.
     :type band: str, optional

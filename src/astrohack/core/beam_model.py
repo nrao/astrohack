@@ -24,8 +24,9 @@ CENTRE_TOLERANCE = 1e-4  # lambda / diameter
 
 METHOD = (
     "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
-    "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels. Each antenna "
-    "has one pointing offset for all windows, which puts the mean of the centres of the parallel hands at l = m = 0. "
+    "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels. The frequency is "
+    "the weighted mean of the data. Each antenna has one pointing offset for all windows, which puts the mean of the "
+    "centres of the parallel hands at l = m = 0. "
     "Then C_j := (pi C_0)^-1 C_j."
 )
 ORDER_RULE = (
@@ -46,8 +47,8 @@ def process_beam_model_chunk(beam_model_params):
         beam_model_params: Parameter dictionary of the chunk
 
     Returns:
-        Dictionary with the name of the antenna, its pointing offset, the radius of its samples and the normal
-        equations of each DDI, or None if no DDI has usable data
+        Dictionary with the name of the antenna, its pointing offset, the radius of its samples and the frequency and
+        normal equations of each frequency row, or None if no DDI has usable data
     """
     ant_key = beam_model_params["this_ant"]
     ant_xdt = beam_model_params["xdt_data"]
@@ -91,17 +92,19 @@ def process_beam_model_chunk(beam_model_params):
         "centre": centre,
         "radius": float(min(*-low, *high)),
         "fits": {
-            float(window["freq"].mean()): _normal_equations(
-                window, centre, diameter, order
+            (key, i_row): (
+                _mean_frequency(row["freq"], row["weight"]),
+                _normal_equations(row, centre, diameter, order),
             )
-            for window in windows.values()
+            for key, window in windows.items()
+            for i_row, row in _frequency_rows(window, beam_model_params["row_width"])
         },
     }
 
 
 def _read_window(ddi_xdt, chan_group):
     """Samples of all maps of one DDI, averaged over groups of channels"""
-    lm, vis, weight = [], [], []
+    lm, vis, weight, chan_weight = [], [], [], 0.0
     for map_xdt in ddi_xdt.children.values():
         pol = (
             ["RR", "RL", "LR", "LL"]
@@ -119,14 +122,46 @@ def _read_window(ddi_xdt, chan_group):
         lm.append(map_xds.DIRECTIONAL_COSINES.values)
         vis.append(group_vis / np.where(group_weight > 0, group_weight, 1.0))
         weight.append(group_weight)
-        freq = map_xds.chan.values
+        chan_weight += map_weight.sum(axis=(0, 2))
+        chan = map_xds.chan.values
     return {
         "pol": pol,
         "lm": np.concatenate(lm),
         "vis": np.concatenate(vis),
         "weight": np.concatenate(weight),
-        "freq": np.add.reduceat(freq, first) / np.diff(np.r_[first, freq.size]),
+        "freq": np.array(
+            [
+                _mean_frequency(
+                    chan[i : i + chan_group], chan_weight[i : i + chan_group]
+                )
+                for i in first
+            ]
+        ),
+        "offset": np.array([chan[i : i + chan_group].mean() for i in first])
+        - chan.min(),
     }
+
+
+def _mean_frequency(freq, weight):
+    """Mean frequency of the data, or of the channels if there are no data"""
+    weight = weight if weight.ndim == 1 else weight.sum(axis=(0, 2))
+    return float(np.average(freq, weights=weight if weight.any() else None))
+
+
+def _frequency_rows(window, row_width):
+    """Number and data of each frequency row of the models in a DDI"""
+    if row_width is None:
+        return [(0, window)]
+    i_row = (window["offset"] // row_width).astype(int)
+    return [
+        (
+            int(i),
+            window
+            | {key: window[key][:, i_row == i] for key in ("vis", "weight")}
+            | {"freq": window["freq"][i_row == i]},
+        )
+        for i in np.unique(i_row)
+    ]
 
 
 def _normal_equations(window, centre, diameter, order):
@@ -174,15 +209,24 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
     max_condition = beam_model_params["max_condition"]
     n_term = n_zernike_terms(beam_model_params["max_radial_order"])
     mean_rows, antenna_rows = [], {}
-    for freq in sorted({freq for fit in antenna_fits for freq in fit["fits"]}):
-        equations = {
-            fit["antenna"]: fit["fits"][freq]
-            for fit in antenna_fits
-            if freq in fit["fits"]
-        }
+    frequency_rows = {}
+    for fit in antenna_fits:
+        for row, (freq, equation) in fit["fits"].items():
+            frequency_rows.setdefault(row, {})[fit["antenna"]] = freq, equation
+    for antenna_equations in sorted(
+        frequency_rows.values(), key=lambda row: min(freq for freq, _ in row.values())
+    ):
+        equations = {ant: eq for ant, (_, eq) in antenna_equations.items()}
         orders = {ant: eq.usable_order(max_condition) for ant, eq in equations.items()}
         with_data = [order for order in orders.values() if order >= 0]
         order = int(np.median(with_data)) if with_data else -1
+        freq = np.median(
+            [
+                freq
+                for ant, (freq, _) in antenna_equations.items()
+                if orders[ant] >= order
+            ]
+        )
         if order < 2:
             logger.warning(f"No usable beam at {freq / 1e6:.0f} MHz, leaving it out")
             continue

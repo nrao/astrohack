@@ -34,6 +34,11 @@
             "nullable": false,
             "min": 1
         },
+        "row_width":{
+            "type": ["float", "int"],
+            "nullable": true,
+            "min": 0
+        },
         "band":{
             "type":["str"],
             "nullable": true

@@ -197,6 +197,13 @@ def parse(pipeline_type: str, stages: list):
     )
 
     parser.add_argument(
+        "--row-width",
+        default=None,
+        type=float,
+        help="Width in Hz of the frequency rows of the beam models, the default is one row for each spectral window.",
+    )
+
+    parser.add_argument(
         "--band",
         default=None,
         type=str,

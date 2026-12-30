@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
 
 from astrohack import __version__
 from astrohack.beam_model import beam_model
@@ -136,3 +137,24 @@ def test_small_map_gets_a_lower_order(tmp_path):
     arm_xdt = beam_model(holog, max_radial_order=10, antenna_models=False)
     orders = next(iter(arm_xdt.children.values())).attrs["provenance"]["radial_order"]
     assert orders[0] < orders[1] <= 10
+
+
+def test_frequency_rows(tmp_path):
+    """Rows of 4 MHz in DDIs of four channels of 2 MHz, with the first channel flagged"""
+    holog = str(tmp_path / "rows.holog.zarr")
+    beam = _true_beam()
+    _write_holog(holog, beam, noise=1.0e-3, reach=0.022)
+    for ant in OFFSETS:
+        for ddi in FREQUENCIES:
+            group = zarr.open_group(f"{holog}/{ant}/{ddi}/map_0", mode="r+")
+            group["WEIGHT"][:, 0] = 0.0
+
+    arm_xdt = beam_model(
+        holog, max_radial_order=ORDER, chan_group=1, row_width=4.0e6, label="rows"
+    )
+
+    model_xds = arm_xdt["evla_holography_rows_mean"].dataset
+    expected = [f + step for f in FREQUENCIES.values() for step in (2.0e6, 5.0e6)]
+    np.testing.assert_allclose(model_xds.frequency, expected)
+    for i_freq in range(4):
+        assert _beam_error(model_xds, beam, i_freq) < 3.0e-3

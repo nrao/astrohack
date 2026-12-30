@@ -43,7 +43,7 @@ The pipeline has been written with a simple command line interface that expects 
                                          [--phase-like-colormap PHASE_LIKE_COLORMAP] [-u {km,mi,m,yd,ft,in,cm,mm,um,mils}]
                                          [--threshold THRESHOLD] [--combined_threshold COMBINED_THRESHOLD]
                                          [--products {panels,beam-model,all}] [--max-radial-order MAX_RADIAL_ORDER]
-                                         [--band BAND] [--label LABEL]
+                                         [--row-width ROW_WIDTH] [--band BAND] [--label LABEL]
                                          filename [refant]
 
     Holography reduction pipeline
@@ -129,6 +129,8 @@ The pipeline has been written with a simple command line interface that expects 
                             antenna response model store, or both (default is panels). There is no report for the beam models.
       --max-radial-order MAX_RADIAL_ORDER
                             Highest radial order of the Zernike models of the beam (default is 10)
+      --row-width ROW_WIDTH
+                            Width in Hz of the frequency rows of the beam models, the default is one row for each spectral window.
       --band BAND           Receiver band for the names and attributes of the beam models, e.g.: S
       --label LABEL         Label for the names of the beam models, the default is the year of the observation.
 

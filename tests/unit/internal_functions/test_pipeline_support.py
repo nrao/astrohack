@@ -6,6 +6,7 @@ import pytest
 
 from astrohack.utils.pipeline_support import (
     fetch_ms_metadata_for_holography,
+    find_scanning_antennas,
     rank_reference_antennas,
 )
 
@@ -83,3 +84,29 @@ def test_reference_antenna_ranking(order):
         np.array([name == "moving" for name in names])[order],
     )
     assert ranked == ["near", "middle", "flagged", "far"]
+
+
+def test_scanning_antennas(monkeypatch):
+    """A tracking antenna can have a few samples with an offset, and an antenna can have no samples"""
+    all_samples = np.repeat([0, 1, 2], 100)
+    with_offset = np.repeat([0, 1], [99, 2])
+
+    class Table:
+        def __init__(self, antennas=None):
+            self.antennas = antennas
+
+        def open(self, name):
+            pass
+
+        def close(self):
+            pass
+
+        def taql(self, command):
+            return Table(with_offset if "POINTING_OFFSET" in command else all_samples)
+
+        def getcol(self, name):
+            return self.antennas
+
+    monkeypatch.setitem(sys.modules, "casatools", types.SimpleNamespace(table=Table))
+    is_moving = find_scanning_antennas("test.ms", 4, (10.0, 20.0))
+    np.testing.assert_array_equal(is_moving, [True, False, False, False])

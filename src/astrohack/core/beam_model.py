@@ -21,6 +21,7 @@ ANTENNA_SCATTER = "COEFFICIENT_ANTENNA_SCATTER"
 
 CENTRE_ORDER = 6
 CENTRE_TOLERANCE = 1e-4  # lambda / diameter
+MAX_ERROR_RATIO = 3
 
 METHOD = (
     "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
@@ -32,7 +33,8 @@ METHOD = (
 ORDER_RULE = (
     "Highest radial order for which the condition number of the fit is at most {max_condition:g}, in the median over "
     "the antennas. Terms of a higher order are 0. An antenna whose samples do not support this order is left out at "
-    "this frequency."
+    "this frequency, and so is one whose standard error is more than {max_error_ratio:g} times the median over the "
+    "antennas."
 )
 MAX_RADIUS_RULE = (
     "Smallest product of the radius and the frequency in GHz. The radius is the smallest of -P1(l), P99(l), -P1(m) "
@@ -220,17 +222,11 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
         orders = {ant: eq.usable_order(max_condition) for ant, eq in equations.items()}
         with_data = [order for order in orders.values() if order >= 0]
         order = int(np.median(with_data)) if with_data else -1
-        freq = np.median(
-            [
-                freq
-                for ant, (freq, _) in antenna_equations.items()
-                if orders[ant] >= order
-            ]
-        )
+        used = [ant for ant, ant_order in orders.items() if ant_order >= order]
+        freq = np.median([antenna_equations[ant][0] for ant in used])
         if order < 2:
             logger.warning(f"No usable beam at {freq / 1e6:.0f} MHz, leaving it out")
             continue
-        used = [ant for ant, ant_order in orders.items() if ant_order >= order]
         if len(used) < len(orders):
             logger.warning(
                 f"{freq / 1e6:.0f} MHz: leaving out {', '.join(sorted(set(orders) - set(used)))}, the samples do not "
@@ -247,6 +243,19 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
                 *[equations[ant].solve(order) for ant in used], strict=True
             )
         )
+        total_error = np.linalg.norm(errors, axis=(1, 2))
+        good = total_error <= MAX_ERROR_RATIO * np.median(total_error)
+        if not good.all():
+            noisy = [
+                ant for ant, is_good in zip(used, good, strict=True) if not is_good
+            ]
+            logger.warning(
+                f"{freq / 1e6:.0f} MHz: leaving out {', '.join(sorted(noisy))}, the errors are more than "
+                f"{MAX_ERROR_RATIO} times the median"
+            )
+            used = [ant for ant in used if ant not in noisy]
+            values, errors = values[good], errors[good]
+            freq = np.median([antenna_equations[ant][0] for ant in used])
         n_ant = len(used)
         deviation = np.abs(values - values.mean(axis=0)) ** 2
         common = {"frequency": freq, "order": order}
@@ -305,7 +314,9 @@ def _create_dataset(
         "start_time_mjd": float(first["start time"]),
         "method": METHOD,
         "radial_order": [row["order"] for row in rows],
-        "radial_order_rule": ORDER_RULE.format(max_condition=max_condition),
+        "radial_order_rule": ORDER_RULE.format(
+            max_condition=max_condition, max_error_ratio=MAX_ERROR_RATIO
+        ),
         "max_radius_rule": MAX_RADIUS_RULE,
         "pointing_offset_arcmin": {
             fit["antenna"]: np.degrees(60 * fit["centre"]).tolist() for fit in fits

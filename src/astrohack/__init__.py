@@ -9,6 +9,7 @@ from rich.traceback import install
 from toolviper.utils.logger import setup_logger
 
 from astrohack.antenna.telescope import get_proper_telescope as get_proper_telescope
+from astrohack.beam_model import beam_model as beam_model
 from astrohack.beamcut import beamcut as beamcut
 from astrohack.cassegrain_ray_tracing import (
     apply_holog_phase_fitting_to_rt_xds as apply_holog_phase_fitting_to_rt_xds,

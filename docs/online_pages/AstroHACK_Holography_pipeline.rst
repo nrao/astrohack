@@ -30,7 +30,7 @@ The pipeline has been written with a simple command line interface that expects 
 
     usage: holography-reduction-pipeline [-h] [-r ROOT_NAME] [-s SPW] [-a ANTENNA] [-n NCORES] [-m MEMORY_PER_CORE]
                                          [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}] [-o] [-y] [--reimport-asdm]
-                                         [--starting-stage {calibration,extract_pointing,extract_holog,holog,panel,exports,report}]
+                                         [--starting-stage {calibration,extract_pointing,extract_holog,beam_model,holog,panel,exports,report}]
                                          [--dpi DPI] [-d DATA_COLUMN] [--plot-pointing] [--exclude-bad-antennas EXCLUDE_BAD_ANTENNAS]
                                          [-q QUACK_NCHAN] [-f HOLOGRAPHY_FIELD] [--baseline-average-nearest BASELINE_AVERAGE_NEAREST]
                                          [--pointing-interpolation-method {linear,gaussian}] [--grid-size GRID_SIZE]
@@ -42,6 +42,8 @@ The pipeline has been written with a simple command line interface that expects 
                                          [--deviation-unit {km,mi,m,yd,ft,in,cm,mm,um,mils}] [--amplitude-colormap AMPLITUDE_COLORMAP]
                                          [--phase-like-colormap PHASE_LIKE_COLORMAP] [-u {km,mi,m,yd,ft,in,cm,mm,um,mils}]
                                          [--threshold THRESHOLD] [--combined_threshold COMBINED_THRESHOLD]
+                                         [--products {panels,beam-model,all}] [--max-radial-order MAX_RADIAL_ORDER]
+                                         [--band BAND] [--label LABEL]
                                          filename [refant]
 
     Holography reduction pipeline
@@ -69,7 +71,7 @@ The pipeline has been written with a simple command line interface that expects 
       -o, --overwrite       Overwrite existing files if found
       -y, --assume-yes      Assume yes on proceed.
       --reimport-asdm       Forcefully re-import the asdm file is the ms already exists (default: False)
-      --starting-stage {calibration,extract_pointing,extract_holog,holog,panel,exports,report}
+      --starting-stage {calibration,extract_pointing,extract_holog,beam_model,holog,panel,exports,report}
                             Starting stage in which to start processing (default: calibration).
       --dpi DPI             Dots Per Inch for plotting, default is 300
       -d DATA_COLUMN, --data-column DATA_COLUMN
@@ -123,6 +125,13 @@ The pipeline has been written with a simple command line interface that expects 
                             Threshold above which to include panel screws in --screw-unit (default is 15.0)
       --combined_threshold COMBINED_THRESHOLD
                             Threshold on the sum of all panel screws in a panel in --screw-unit (default is 45.0)
+      --products {panels,beam-model,all}
+                            Products to make from the extracted holographies: panel adjustments, Zernike models of the beam in an
+                            antenna response model store, or both (default is panels). There is no report for the beam models.
+      --max-radial-order MAX_RADIAL_ORDER
+                            Highest radial order of the Zernike models of the beam (default is 10)
+      --band BAND           Receiver band for the names and attributes of the beam models, e.g.: S
+      --label LABEL         Label for the names of the beam models, the default is the year of the observation.
 
 Calibration stage
 #################
@@ -226,6 +235,8 @@ After calibration the pipeline then proceeds to run AstroHACK's functions:
 #. `extract_pointing <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/extract_pointing/index.html>`_: Extract pointing data from the MS onto a ``.point.zarr`` file that is arranged in a convenient way for further processing.
 
 #. `extract_holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/extract_holog/index.html>`_: Identify moving antennas from the pointing data, then extract visibilities from the ms for these antennas and finally match the pointing data to the visibilities.
+
+#. Optionally ``beam_model`` (``--products beam-model`` or ``--products all``) fits Zernike models of the full Jones beam to the samples on the sky and writes them to an ``.arm.zarr`` store in the antenna response model schema of XRADIO. With ``--products beam-model`` the pipeline ends here. This needs a version of XRADIO with ``xradio.antenna_response_model``.
 
 #. `holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/holog/index.html>`_: Grid the visibility data onto beam images, then perform a zero padded 2D FFT of the beam images to obtain aperture images, these aperture images are then fitted with zernike polynomials to obtain a description of the macro-scale perturbations of the aperture and then finally a phase model is subtracted from the aperture to account from minor optical misalignments, such as reference pointing errors and being slightly out of focus.
 

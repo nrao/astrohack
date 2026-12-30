@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from astrohack import (
+    beam_model,
     combine,
     extract_holog,
     extract_pointing,
@@ -177,6 +178,38 @@ def parse(pipeline_type: str, stages: list):
         help="Threshold on the sum of all panel screws in a panel in --screw-unit (default is %(default)s)",
     )
 
+    parser.add_argument(
+        "--products",
+        default="panels",
+        type=str,
+        choices=["panels", "beam-model", "all"],
+        help=(
+            "Products to make from the extracted holographies: panel adjustments, Zernike models of the beam in an "
+            "antenna response model store, or both (default is %(default)s). There is no report for the beam models."
+        ),
+    )
+
+    parser.add_argument(
+        "--max-radial-order",
+        default=10,
+        type=int,
+        help="Highest radial order of the Zernike models of the beam (default is %(default)s)",
+    )
+
+    parser.add_argument(
+        "--band",
+        default=None,
+        type=str,
+        help="Receiver band for the names and attributes of the beam models, e.g.: S",
+    )
+
+    parser.add_argument(
+        "--label",
+        default=None,
+        type=str,
+        help="Label for the names of the beam models, the default is the year of the observation.",
+    )
+
     return vars(parser.parse_args())
 
 
@@ -187,6 +220,7 @@ def param_init(pipeline_type: str, msger: MessageBoard):
         "gain_cal": ".gcal",
         "point": ".point.zarr",
         "holog": ".holog.zarr",
+        "arm": ".arm.zarr",
         "image": ".image.zarr",
         "combine": ".combine.zarr",
         "panel": ".panel.zarr",
@@ -197,6 +231,7 @@ def param_init(pipeline_type: str, msger: MessageBoard):
         "calibration",
         "extract_pointing",
         "extract_holog",
+        "beam_model",
         "holog",
         "panel",
         "exports",
@@ -335,12 +370,24 @@ def run_astrohack_reduction(input_param_dict: dict, msger: MessageBoard):
 
     exec_list = [
         ["extract_holog", extract_pointing],
-        ["holog", extract_holog],
+        ["beam_model", extract_holog],
+        ["holog", beam_model],
         ["panel", holog],
         ["exports", panel],
     ]
 
     for next_stage, function in exec_list:
+        if (
+            input_param_dict["processing_stage"] == "beam_model"
+            and param_dict["products"] == "panels"
+        ):
+            input_param_dict["processing_stage"] = "holog"
+        if (
+            input_param_dict["processing_stage"] == "holog"
+            and param_dict["products"] == "beam-model"
+        ):
+            input_param_dict["processing_stage"] = "finished"
+            break
         if status and input_param_dict["processing_stage"] == function.__name__:
             if (
                 input_param_dict["processing_stage"] == "panel"
@@ -580,7 +627,7 @@ def main():
 
     main_param_dict, stages = param_init(pipeline_type, msger)
 
-    astrohack_stages = stages[1:6]
+    astrohack_stages = stages[1:-1]
     main_param_dict["processing_stage"] = main_param_dict["starting_stage"]
 
     if main_param_dict["processing_stage"] == stages[0]:
@@ -603,4 +650,9 @@ def main():
         client.shutdown()
 
     pipeline_end = time.time()
-    msger.goodbye_message(pipeline_type, main_param_dict, pipeline_end - pipeline_start)
+    if main_param_dict["products"] != "panels":
+        msger.one_liner(f"Beam models saved at: {main_param_dict['arm_name']}")
+    if main_param_dict["products"] != "beam-model":
+        msger.goodbye_message(
+            pipeline_type, main_param_dict, pipeline_end - pipeline_start
+        )

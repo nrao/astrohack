@@ -570,6 +570,32 @@ def rank_reference_antennas(
     return [names[i_ant] for i_ant in np.argsort(-score) if usable[i_ant]]
 
 
+def find_scanning_antennas(ms_name: str, n_ant: int, mapping_times) -> np.ndarray:
+    """
+    Find the antennas that scan the beam, which have pointing offsets in most samples. The antennas that track the
+    source can have a few, at the edges of the scans or in scans with an offset of the whole array.
+    :param ms_name: Name of the measurement set
+    :param n_ant: Number of antennas
+    :param mapping_times: First and last time of the mapping scans
+    :return: True for the antennas that scan the beam
+    """
+    import casatools
+
+    table = casatools.table()
+    table.open(f"{ms_name}/POINTING")
+    mapping = (
+        f"select ANTENNA_ID from '{ms_name}/POINTING' "
+        f"where TIME between {mapping_times[0]!r} and {mapping_times[1]!r}"
+    )
+    n_samples = []
+    for condition in ("", " and any(abs(POINTING_OFFSET) > 1e-12)"):
+        samples = table.taql(mapping + condition)
+        n_samples.append(np.bincount(samples.getcol("ANTENNA_ID"), minlength=n_ant))
+        samples.close()
+    table.close()
+    return n_samples[1] > n_samples[0] / 2
+
+
 def choose_reference_antennas(ms_name: str, scans, spws, mapping_times) -> str:
     """
     Choose the reference antennas for the calibration of a holography
@@ -588,15 +614,7 @@ def choose_reference_antennas(ms_name: str, scans, spws, mapping_times) -> str:
     positions = table.getcol("POSITION").T
     table.close()
 
-    # The antennas that scan the beam are those with pointing offsets in the mapping scans, as in extract_pointing
-    table.open(f"{ms_name}/POINTING")
-    moving = table.taql(
-        f"select distinct ANTENNA_ID from '{ms_name}/POINTING' where any(abs(POINTING_OFFSET) > 1e-12) "
-        f"and TIME between {mapping_times[0]!r} and {mapping_times[1]!r}"
-    )
-    is_moving = np.isin(np.arange(len(names)), moving.getcol("ANTENNA_ID"))
-    moving.close()
-    table.close()
+    is_moving = find_scanning_antennas(ms_name, len(names), mapping_times)
 
     selections = [(i_spw, corr) for i_spw in spws for corr in ("RR", "LL")]
     summaries = casatasks.flagdata(

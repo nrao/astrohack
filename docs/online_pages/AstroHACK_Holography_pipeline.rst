@@ -18,7 +18,7 @@ This pipeline has been written under the assumption that the user will be runnin
 Pipeline interface
 ##################
 
-The pipeline has been written with a simple command line interface that expects one mandatory argument from the user, the name of the dataset to be processed (be it an MS or an ASDM). If starting from the calibration stage a reference antenna is also a mandatory argument. Several execution customization options are available, a simple help can be accessed with the ``-h`` flag:
+The pipeline has been written with a simple command line interface that expects one mandatory argument from the user, the name of the dataset to be processed (be it an MS or an ASDM). A reference antenna for the calibration is an optional argument. Without it the pipeline ranks the antennas that track the source by their share of unflagged calibration data and their distance to the centre of the array, and gives this list to CASA. Several execution customization options are available, a simple help can be accessed with the ``-h`` flag:
 
 .. code-block::
 
@@ -48,7 +48,8 @@ The pipeline has been written with a simple command line interface that expects 
 
     positional arguments:
       filename              Path to the input dataset to process.
-      refant                Reference antenna for calibration
+      refant                Reference antenna for calibration, the default is to choose tracking antennas near the centre of the array
+                            with few flags.
 
     options:
       -h, --help            show this help message and exit
@@ -126,7 +127,6 @@ The pipeline has been written with a simple command line interface that expects 
 Calibration stage
 #################
 
-With a reference antenna chosen it is now time to run the holography pipeline.
 The first step of the pipeline is to check whether the data is an ASDM or an MS and if it is an ASDM if it needs to be imported into an MS. With an MS in hands the pipeline proceeds to fetching some metadata from it and then prints a summary of what it has found and which parameters it will use for calibration and further data reduction, e.g.:
 
 .. code-block::
@@ -191,10 +191,10 @@ The first step of the pipeline is to check whether the data is an ASDM or an MS 
         panel_name                    => otf-ku.panel.zarr
         exports_name                  => otf-ku.exports
         report_name                   => otf-ku-report.html
-        quacked_spw_selection         => 0~7:4~60
-        quacked_base_band_selection   => ['0~3:4~60', '4~7:4~60']
-        delay_spwmap                  => [np.int64(0), np.int64(0), np.int64(0), np.int64(0), np.int64(4), np.int64(4), np.int64(4), np.int64(4), np.int64(0), np.int64(0)]
-        full_spwmap                   => [np.int64(0), np.int64(1), np.int64(2), np.int64(3), np.int64(4), np.int64(5), np.int64(6), np.int64(7), np.int64(8), np.int64(9)]
+        quacked_spw_selection         => 0:4~60,1:4~60,2:4~60,3:4~60,4:4~60,5:4~60,6:4~60,7:4~60
+        quacked_base_band_selection   => ['0:4~60,1:4~60,2:4~60,3:4~60', '4:4~60,5:4~60,6:4~60,7:4~60']
+        delay_spwmap                  => [0, 0, 0, 0, 4, 4, 4, 4, 0, 0]
+        full_spwmap                   => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         calibration_scans             => 2,5,26,47,68,89,92,113,134,155,176,179,200,221,242,263,266,287,304
         holography_scans              => 8,12,16,20,24,29,33,37,41,45,50,54,58,62,66,71,75,79,83,87,95,99,103,107,111,116,120,124,128,132,137,141,145,149,153,158,162,166,170,174,182,186,190,194,198,203,207,211,215,219,224,228,232,236,240,245,249,253,257,261,269,273,277,281,285,290,294,298,302
         parallel                      => True
@@ -210,7 +210,7 @@ The check before proceeding can be suppressed by adding the ``-y`` option to the
 
 The code will then proceed through the calibration steps:
 
-#. Delay calibration with ``gaincal(gaintype="K")``, which is done separately for the two basebands.
+#. Delay calibration with ``gaincal(gaintype="K")``, which is done separately for each baseband.
 
 #. Bandpass calibration with ``bandpass``.
 

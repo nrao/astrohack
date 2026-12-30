@@ -258,7 +258,7 @@ def prepare_cross_hand_calibration(param_dict: dict, msger: MessageBoard):
 
 
 def solve_cross_hands(
-    param_dict: dict, msger: MessageBoard, calibrators, gaintable, spwmap
+    param_dict: dict, msger: MessageBoard, calibrators, gaintable, spwmap, interp
 ):
     """Solve for the leakages and for the phase between the hands, for each channel
 
@@ -280,6 +280,7 @@ def solve_cross_hands(
             "combine": "scan,field",
             "gaintable": gaintable,
             "spwmap": spwmap,
+            "interp": interp,
         },
         msger,
         intended_output=leakage_cal,
@@ -322,6 +323,7 @@ def solve_cross_hands(
             "combine": "scan",
             "gaintable": [*gaintable, leakage_cal],
             "spwmap": [*spwmap, param_dict["full_spwmap"]],
+            "interp": [*interp, ""],
         },
         msger,
         intended_output=phase_cal,

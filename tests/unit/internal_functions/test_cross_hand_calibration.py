@@ -1,5 +1,9 @@
+from collections import defaultdict
+
 import numpy as np
 
+from astrohack.scripts.holography import holography_reduction_pipeline as pipeline
+from astrohack.utils import cross_hand_calibration
 from astrohack.utils.cross_hand_calibration import (
     center_leakages,
     edge_channels,
@@ -46,3 +50,52 @@ def test_edge_channels():
     assert edge_channels({2: 64, 3: 8}, 3) == ["2:0;1;2;62;63", "3:0;1;2;6;7"]
     assert edge_channels({2: 64}, 1) == ["2:0"]
     assert edge_channels({2: 64}, 0) == []
+
+
+def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
+    calls = []
+
+    def record(task, parameters, *args, **kwargs):
+        # The lists of tables grow after the call
+        calls.append(
+            (
+                task,
+                {
+                    k: list(v)
+                    for k, v in parameters.items()
+                    if k in ("gaintable", "spwmap", "interp")
+                },
+            )
+        )
+        return True
+
+    calibrators = {"unpolarized_scans": [1], "angle_scans": [2], "field_names": {}}
+    for module in (pipeline, cross_hand_calibration):
+        monkeypatch.setattr(module, "run_casatask", record)
+    monkeypatch.setattr(
+        cross_hand_calibration, "_center_leakage_table", lambda name: None
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "prepare_cross_hand_calibration",
+        lambda *_: (["antpos", "gceff"], calibrators),
+    )
+    parameters = defaultdict(
+        str,
+        calibrate_cross_hands=True,
+        quacked_base_band_selection=["0"],
+        full_spwmap=[0],
+        delay_spwmap=[0],
+        bandpass_cal_name="bandpass",
+    )
+    pipeline.run_casa_calibration(parameters, None)
+    after = [(task, p) for task, p in calls if "bandpass" in p.get("gaintable", [])]
+    assert [task for task, _ in after] == ["gaincal", "polcal", "polcal", "applycal"]
+    for _, p in after:
+        assert len(p["gaintable"]) == len(p["spwmap"]) == len(p["interp"])
+        flagged = [
+            t
+            for t, i in zip(p["gaintable"], p["interp"], strict=True)
+            if i == ",linearflag"
+        ]
+        assert flagged == ["bandpass"]

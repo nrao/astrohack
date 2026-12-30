@@ -352,6 +352,10 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
     if bandpass_ok:
         gaintable.append(param_dict["bandpass_cal_name"])
         spwmap.append(param_dict["full_spwmap"])
+        interp = [""] * len(gaintable)
+        if param_dict["calibrate_cross_hands"]:
+            # Flag the channels without a solution, a value from the next channel is wrong on the edge of a window
+            interp[-1] = ",linearflag"
         gaincal_ok = run_casatask(
             "gaincal",
             {
@@ -366,6 +370,7 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
                 "scan": param_dict["calibration_scans"],
                 "gaintable": gaintable,
                 "spwmap": spwmap,
+                "interp": interp,
             },
             msger,
             intended_output=param_dict["gain_cal_name"],
@@ -377,12 +382,14 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
     if gaincal_ok:
         gaintable.append(param_dict["gain_cal_name"])
         spwmap.append(param_dict["full_spwmap"])
+        interp.append("")
         selection = {"field": f"{param_dict['holography_field']}"}
         if param_dict["calibrate_cross_hands"]:
             gaintable += solve_cross_hands(
-                param_dict, msger, calibrators, gaintable, spwmap
+                param_dict, msger, calibrators, gaintable, spwmap, interp
             )
             spwmap += [param_dict["full_spwmap"]] * 2
+            interp += ["", ""]
             selection = {
                 "scan": f"{param_dict['calibration_scans']},{param_dict['holography_scans']}"
             }
@@ -397,6 +404,7 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
                 else "calonly",
                 "gaintable": gaintable,
                 "spwmap": spwmap,
+                "interp": interp,
             },
             msger,
         )

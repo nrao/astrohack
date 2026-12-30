@@ -42,6 +42,7 @@ The pipeline has been written with a simple command line interface that expects 
                                          [--deviation-unit {km,mi,m,yd,ft,in,cm,mm,um,mils}] [--amplitude-colormap AMPLITUDE_COLORMAP]
                                          [--phase-like-colormap PHASE_LIKE_COLORMAP] [-u {km,mi,m,yd,ft,in,cm,mm,um,mils}]
                                          [--threshold THRESHOLD] [--combined_threshold COMBINED_THRESHOLD]
+                                         [--calibrate-cross-hands]
                                          filename [refant]
 
     Holography reduction pipeline
@@ -122,6 +123,10 @@ The pipeline has been written with a simple command line interface that expects 
                             Threshold above which to include panel screws in --screw-unit (default is 15.0)
       --combined_threshold COMBINED_THRESHOLD
                             Threshold on the sum of all panel screws in a panel in --screw-unit (default is 45.0)
+      --calibrate-cross-hands
+                            Calibrate all four correlations: flag the data, use models of the calibrators and the prior
+                            calibrations, and solve for the leakages with 3C147 and for the phase between the hands with
+                            3C138 or 3C286. For circular feeds up to 5 GHz.
 
 Calibration stage
 #################
@@ -217,6 +222,18 @@ The code will then proceed through the calibration steps:
 #. Amplitude and Phase calibration with ``gaincal(calmode="AP")``.
 
 #. Application of all the previously computed calibration tables with ``applycal``.
+
+With ``--calibrate-cross-hands`` the pipeline also calibrates RL and LR, for beams in full polarization. This needs scans
+of 3C147, which is not polarized below 5 GHz, and a scan of 3C138 or 3C286 with the intent ``CALIBRATE_POL_ANGLE``. The
+additional steps are:
+
+#. Before the delay calibration: flags with ``flagdata``, models of the calibrators with ``setjy``, and tables for the antenna positions, the gain curves and the ionosphere with ``gencal``.
+
+#. After the gain calibration: leakage of each channel from all scans of 3C147 with ``polcal(poltype="Df")``. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
+
+#. Phase between the hands with ``polcal(poltype="Xf")``, from the known polarization of 3C138 or 3C286.
+
+The tables are applied with ``parang=False``, so that the data stay in the frame of the feeds.
 
 Holography processing
 ###################

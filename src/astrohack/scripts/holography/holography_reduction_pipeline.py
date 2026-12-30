@@ -16,6 +16,10 @@ from astrohack import (
 )
 from astrohack.antenna.panel_fitting import PANEL_MODEL_DICT
 from astrohack.utils.constants import length_units
+from astrohack.utils.cross_hand_calibration import (
+    prepare_cross_hand_calibration,
+    solve_cross_hands,
+)
 from astrohack.utils.pipeline_support import (
     MessageBoard,
     add_basic_info_and_parameters_to_report,
@@ -177,6 +181,16 @@ def parse(pipeline_type: str, stages: list):
         help="Threshold on the sum of all panel screws in a panel in --screw-unit (default is %(default)s)",
     )
 
+    parser.add_argument(
+        "--calibrate-cross-hands",
+        action="store_true",
+        help=(
+            "Calibrate all four correlations: flag the data, use models of the calibrators and the prior calibrations, "
+            "and solve for the leakages with 3C147 and for the phase between the hands with 3C138 or 3C286. For "
+            "circular feeds up to 5 GHz."
+        ),
+    )
+
     return vars(parser.parse_args())
 
 
@@ -185,6 +199,11 @@ def param_init(pipeline_type: str, msger: MessageBoard):
         "delay_cal": ".dcal",
         "bandpass_cal": ".bcal",
         "gain_cal": ".gcal",
+        "antpos_cal": ".antpos",
+        "gceff_cal": ".gceff",
+        "tecim_cal": ".tecim",
+        "leakage_cal": ".dfcal",
+        "cross_phase_cal": ".xfcal",
         "point": ".point.zarr",
         "holog": ".holog.zarr",
         "image": ".image.zarr",
@@ -217,6 +236,11 @@ def param_init(pipeline_type: str, msger: MessageBoard):
 
 
 def run_casa_calibration(param_dict: dict, msger: MessageBoard):
+    gaintable = []
+    if param_dict["calibrate_cross_hands"]:
+        gaintable, calibrators = prepare_cross_hand_calibration(param_dict, msger)
+    spwmap = [[] for _ in gaintable]
+
     delay_success = []
     intended_delay_out = param_dict["delay_cal_name"]
     overwrite_delay = param_dict["overwrite"]
@@ -237,6 +261,8 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
                     "append": append_delay,
                     "calmode": "p",
                     "combine": "spw",
+                    "gaintable": gaintable,
+                    "spwmap": spwmap,
                 },
                 msger,
                 intended_output=intended_delay_out,
@@ -247,8 +273,6 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
         overwrite_delay = False
         intended_delay_out = None
 
-    gaintable = []
-    spwmap = []
     delay_ok = np.all(delay_success)
 
     if delay_ok:
@@ -302,13 +326,24 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
     if gaincal_ok:
         gaintable.append(param_dict["gain_cal_name"])
         spwmap.append(param_dict["full_spwmap"])
+        selection = {"field": f"{param_dict['holography_field']}"}
+        if param_dict["calibrate_cross_hands"]:
+            gaintable += solve_cross_hands(
+                param_dict, msger, calibrators, gaintable, spwmap
+            )
+            spwmap += [param_dict["full_spwmap"]] * 2
+            selection = {
+                "scan": f"{param_dict['calibration_scans']},{param_dict['holography_scans']}"
+            }
         run_casatask(
             "applycal",
             {
                 "vis": param_dict["ms_name"],
-                "field": f"{param_dict['holography_field']}",
+                **selection,
                 "spw": param_dict["quacked_spw_selection"],
-                "applymode": "calonly",
+                "applymode": "calflag"
+                if param_dict["calibrate_cross_hands"]
+                else "calonly",
                 "gaintable": gaintable,
                 "spwmap": spwmap,
             },

@@ -19,7 +19,6 @@ COEFFICIENTS = "ZERNIKE_POLYNOMIAL_COEFFICIENTS"
 STANDARD_ERROR = "COEFFICIENT_STANDARD_ERROR"
 ANTENNA_SCATTER = "COEFFICIENT_ANTENNA_SCATTER"
 
-CENTRE_ORDER = 6
 CENTRE_TOLERANCE = 1e-4  # lambda / diameter
 MAX_ERROR_RATIO = 3
 
@@ -74,7 +73,8 @@ def process_beam_model_chunk(beam_model_params):
         key: _read_window(ant_xdt[key], beam_model_params["chan_group"])
         for key in ddi_keys
     }
-    centre = _find_centre(windows.values(), diameter, max_condition)
+    order = beam_model_params["max_radial_order"]
+    centre = _find_centre(windows.values(), diameter, order, max_condition)
     if centre is None:
         logger.warning(
             f"{create_dataset_label(ant_key, None)} has no usable beam, skipping it"
@@ -83,7 +83,6 @@ def process_beam_model_chunk(beam_model_params):
 
     lm = np.concatenate([window["lm"] for window in windows.values()]) - centre
     low, high = np.percentile(lm, [1, 99], axis=0)
-    order = beam_model_params["max_radial_order"]
     return {
         "antenna": general["antenna name"],
         "telescope": general["telescope name"],
@@ -176,13 +175,13 @@ def _normal_equations(window, centre, diameter, order):
     return equations
 
 
-def _find_centre(windows, diameter, max_condition, max_iterations=10):
+def _find_centre(windows, diameter, max_order, max_condition, max_iterations=10):
     """Pointing offset of an antenna in radians: the median over its DDIs of the mean centre of the parallel hands"""
     centre = np.zeros(2)
     for _ in range(max_iterations):
         steps = []
         for window in windows:
-            equations = _normal_equations(window, centre, diameter, CENTRE_ORDER)
+            equations = _normal_equations(window, centre, diameter, max_order)
             order = equations.usable_order(max_condition)
             if order >= 2:
                 hands = parallel_hand_centres(equations.solve(order)[0])

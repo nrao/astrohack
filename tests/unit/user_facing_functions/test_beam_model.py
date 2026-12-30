@@ -6,7 +6,11 @@ import zarr
 from astrohack import __version__
 from astrohack.beam_model import beam_model
 from astrohack.utils.constants import clight
-from astrohack.utils.zernike_beam import n_zernike_terms, zernike_beam_terms
+from astrohack.utils.zernike_beam import (
+    n_zernike_terms,
+    parallel_hand_centres,
+    zernike_beam_terms,
+)
 
 pytest.importorskip("xradio.antenna_response_model")
 
@@ -129,6 +133,22 @@ def test_beam_model_returns_the_input_beam(tmp_path):
     )
     assert len(both.children) == 4
     assert both.attrs["default_node"] == "evla_s_holography_2015_mean"
+
+
+def test_high_order_beam_is_centred(tmp_path):
+    """Coma of radial order 7 in both parallel hands moves their maxima"""
+    beam = np.pad(_true_beam(), ((0, 0), (0, n_zernike_terms(8) - n_zernike_terms(6))))
+    beam[[0, 3], 32] = 0.01j
+    holog = str(tmp_path / "coma.holog.zarr")
+    _write_holog(holog, beam, noise=1.0e-4, reach=0.022)
+
+    arm_xdt = beam_model(holog, ddi=1, max_radial_order=8, label="coma")
+
+    for name in ("ea01", "ea02"):
+        model_xds = arm_xdt[f"evla_holography_coma_{name}"].dataset
+        coefficients = model_xds.ZERNIKE_POLYNOMIAL_COEFFICIENTS.values[0]
+        centres = parallel_hand_centres(coefficients.reshape(2, 2, -1))
+        np.testing.assert_allclose(centres.mean(axis=0), 0.0, atol=1.0e-3)
 
 
 def test_small_map_gets_a_lower_order(tmp_path):

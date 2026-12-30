@@ -240,7 +240,7 @@ With ``--calibrate-cross-hands`` the pipeline also calibrates RL and LR, for bea
 of 3C147, which is not polarized below 5 GHz, and a scan of 3C138 or 3C286 with the intent ``CALIBRATE_POL_ANGLE``. The
 additional steps are:
 
-#. Before the delay calibration: flags with ``flagdata``, models of the calibrators with ``setjy``, and tables for the antenna positions, the gain curves and the ionosphere with ``gencal``.
+#. Before the delay calibration: flags with ``flagdata`` (also for the ``--quack-nchan`` channels at the edges, which get no calibration), models of the calibrators with ``setjy``, and tables for the antenna positions, the gain curves and the ionosphere with ``gencal``.
 
 #. After the gain calibration: leakage of each channel from all scans of 3C147 with ``polcal(poltype="Df")``. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
 

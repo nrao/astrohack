@@ -1,0 +1,363 @@
+from datetime import UTC, datetime
+
+import numpy as np
+import toolviper.utils.logger as logger
+import xarray as xr
+import zarr
+from astropy.time import Time
+
+from astrohack.antenna.telescope import get_proper_telescope
+from astrohack.utils.constants import clight
+from astrohack.utils.text import create_dataset_label
+from astrohack.utils.zernike_beam import (
+    ZernikeNormalEquations,
+    n_zernike_terms,
+    parallel_hand_centres,
+)
+
+COEFFICIENTS = "ZERNIKE_POLYNOMIAL_COEFFICIENTS"
+STANDARD_ERROR = "COEFFICIENT_STANDARD_ERROR"
+ANTENNA_SCATTER = "COEFFICIENT_ANTENNA_SCATTER"
+
+CENTRE_ORDER = 6
+CENTRE_TOLERANCE = 1e-4  # lambda / diameter
+
+METHOD = (
+    "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
+    "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels. Each antenna "
+    "has one pointing offset for all windows, which puts the mean of the centres of the parallel hands at l = m = 0. "
+    "Then C_j := (pi C_0)^-1 C_j."
+)
+ORDER_RULE = (
+    "Highest radial order for which the condition number of the fit is at most {max_condition:g}, in the median over "
+    "the antennas. Terms of a higher order are 0. An antenna whose samples do not support this order is left out at "
+    "this frequency."
+)
+MAX_RADIUS_RULE = (
+    "Smallest product of the radius and the frequency in GHz. The radius is the smallest of -P1(l), P99(l), -P1(m) "
+    "and P99(m) over the samples of each antenna, with the percentiles P1 and P99."
+)
+
+
+def process_beam_model_chunk(beam_model_params):
+    """
+    Build the normal equations of the beam fits of all DDIs of one antenna
+    Args:
+        beam_model_params: Parameter dictionary of the chunk
+
+    Returns:
+        Dictionary with the name of the antenna, its pointing offset, the radius of its samples and the normal
+        equations of each DDI, or None if no DDI has usable data
+    """
+    ant_key = beam_model_params["this_ant"]
+    ant_xdt = beam_model_params["xdt_data"]
+    user_ddi = beam_model_params["ddi"]
+    max_condition = beam_model_params["max_condition"]
+    if not isinstance(user_ddi, (list, np.ndarray)):
+        user_ddi = [user_ddi]
+    ddi_keys = [
+        key for key in ant_xdt.children if "all" in user_ddi or int(key[4:]) in user_ddi
+    ]
+    if len(ddi_keys) == 0:
+        return None
+
+    general = next(iter(ant_xdt[ddi_keys[0]].children.values())).attrs["summary"][
+        "general"
+    ]
+    diameter = get_proper_telescope(
+        general["telescope name"], general["antenna name"]
+    ).diameter
+    windows = {
+        key: _read_window(ant_xdt[key], beam_model_params["chan_group"])
+        for key in ddi_keys
+    }
+    centre = _find_centre(windows.values(), diameter, max_condition)
+    if centre is None:
+        logger.warning(
+            f"{create_dataset_label(ant_key, None)} has no usable beam, skipping it"
+        )
+        return None
+
+    lm = np.concatenate([window["lm"] for window in windows.values()]) - centre
+    low, high = np.percentile(lm, [1, 99], axis=0)
+    order = beam_model_params["max_radial_order"]
+    return {
+        "antenna": general["antenna name"],
+        "telescope": general["telescope name"],
+        "start time": general["start time"],
+        "source": general["source"],
+        "diameter": diameter,
+        "pol": next(iter(windows.values()))["pol"],
+        "centre": centre,
+        "radius": float(min(*-low, *high)),
+        "fits": {
+            float(window["freq"].mean()): _normal_equations(
+                window, centre, diameter, order
+            )
+            for window in windows.values()
+        },
+    }
+
+
+def _read_window(ddi_xdt, chan_group):
+    """Samples of all maps of one DDI, averaged over groups of channels"""
+    lm, vis, weight = [], [], []
+    for map_xdt in ddi_xdt.children.values():
+        pol = (
+            ["RR", "RL", "LR", "LL"]
+            if "RR" in map_xdt.pol.values
+            else ["XX", "XY", "YX", "YY"]
+        )
+        map_xds = map_xdt.dataset.sel(pol=pol)
+        map_weight = np.where(
+            np.isfinite(map_xds.VIS.values), map_xds.WEIGHT.values, 0.0
+        )
+        map_vis = np.where(map_weight > 0, map_xds.VIS.values, 0.0)
+        first = np.arange(0, map_weight.shape[1], chan_group)
+        group_weight = np.add.reduceat(map_weight, first, axis=1)
+        group_vis = np.add.reduceat(map_weight * map_vis, first, axis=1)
+        lm.append(map_xds.DIRECTIONAL_COSINES.values)
+        vis.append(group_vis / np.where(group_weight > 0, group_weight, 1.0))
+        weight.append(group_weight)
+        freq = map_xds.chan.values
+    return {
+        "pol": pol,
+        "lm": np.concatenate(lm),
+        "vis": np.concatenate(vis),
+        "weight": np.concatenate(weight),
+        "freq": np.add.reduceat(freq, first) / np.diff(np.r_[first, freq.size]),
+    }
+
+
+def _normal_equations(window, centre, diameter, order):
+    equations = ZernikeNormalEquations(order)
+    for i_chan, freq in enumerate(window["freq"]):
+        directions = (window["lm"] - centre) * freq * diameter / clight
+        equations.add(
+            *directions.T, window["vis"][:, i_chan], window["weight"][:, i_chan]
+        )
+    return equations
+
+
+def _find_centre(windows, diameter, max_condition, max_iterations=10):
+    """Pointing offset of an antenna in radians: the median over its DDIs of the mean centre of the parallel hands"""
+    centre = np.zeros(2)
+    for _ in range(max_iterations):
+        steps = []
+        for window in windows:
+            equations = _normal_equations(window, centre, diameter, CENTRE_ORDER)
+            order = equations.usable_order(max_condition)
+            if order >= 2:
+                hands = parallel_hand_centres(equations.solve(order)[0])
+                steps.append(hands.mean(axis=0) * clight / window["freq"].mean())
+        if len(steps) == 0:
+            return None
+        step = np.median(steps, axis=0) / diameter
+        centre = centre + step
+        max_freq = max(window["freq"].mean() for window in windows)
+        if np.hypot(*step) * max_freq * diameter / clight < CENTRE_TOLERANCE:
+            return centre
+    return None
+
+
+def create_beam_models(antenna_fits, beam_model_params, creator):
+    """
+    Solve the fits with a common radial order for each frequency, and average them over the antennas
+    Args:
+        antenna_fits: Results of process_beam_model_chunk
+        beam_model_params: Parameters of beam_model
+        creator: Name and version of the software
+
+    Returns:
+        Dictionary of antenna response model datasets by node name, the mean model first
+    """
+    max_condition = beam_model_params["max_condition"]
+    n_term = n_zernike_terms(beam_model_params["max_radial_order"])
+    mean_rows, antenna_rows = [], {}
+    for freq in sorted({freq for fit in antenna_fits for freq in fit["fits"]}):
+        equations = {
+            fit["antenna"]: fit["fits"][freq]
+            for fit in antenna_fits
+            if freq in fit["fits"]
+        }
+        orders = {ant: eq.usable_order(max_condition) for ant, eq in equations.items()}
+        with_data = [order for order in orders.values() if order >= 0]
+        order = int(np.median(with_data)) if with_data else -1
+        if order < 2:
+            logger.warning(f"No usable beam at {freq / 1e6:.0f} MHz, leaving it out")
+            continue
+        used = [ant for ant, ant_order in orders.items() if ant_order >= order]
+        if len(used) < len(orders):
+            logger.warning(
+                f"{freq / 1e6:.0f} MHz: leaving out {', '.join(sorted(set(orders) - set(used)))}, the samples do not "
+                f"support radial order {order}"
+            )
+        values, errors = (
+            np.array(
+                [
+                    np.pad(part.reshape(4, -1), ((0, 0), (0, n_term - part.shape[-1])))
+                    for part in parts
+                ]
+            )
+            for parts in zip(
+                *[equations[ant].solve(order) for ant in used], strict=True
+            )
+        )
+        n_ant = len(used)
+        deviation = np.abs(values - values.mean(axis=0)) ** 2
+        common = {"frequency": freq, "order": order}
+        mean_rows.append(
+            common
+            | {
+                "antennas": used,
+                COEFFICIENTS: values.mean(axis=0),
+                STANDARD_ERROR: np.sqrt(np.sum(errors**2, axis=0)) / n_ant,
+                ANTENNA_SCATTER: np.sqrt(deviation.sum(axis=0) / max(n_ant - 1, 1)),
+            }
+        )
+        for ant, value, error in zip(used, values, errors, strict=True):
+            antenna_rows.setdefault(ant, []).append(
+                common | {COEFFICIENTS: value, STANDARD_ERROR: error}
+            )
+    if len(mean_rows) == 0:
+        return {}
+
+    first = antenna_fits[0]
+    label = beam_model_params["label"]
+    if label is None:
+        label = str(Time(first["start time"], format="mjd").datetime.year)
+    band = beam_model_params["band"]
+    prefix = "_".join(
+        part.lower() for part in (first["telescope"], band, "holography", label) if part
+    )
+    arguments = (antenna_fits, band, label, max_condition, creator)
+    antennas = sorted(antenna_rows)
+    models = {
+        f"{prefix}_mean": _create_dataset(
+            mean_rows, antennas, f"Mean over {len(antennas)} antennas", *arguments
+        )
+    }
+    if beam_model_params["antenna_models"]:
+        for ant in antennas:
+            models[f"{prefix}_{ant}"] = _create_dataset(
+                antenna_rows[ant], [ant], f"Antenna {ant}", *arguments
+            )
+    return models
+
+
+def _create_dataset(
+    rows, antennas, description, antenna_fits, band, label, max_condition, creator
+):
+    """Antenna response model dataset of the rows, one for each frequency"""
+    from xradio.antenna_response_model import ZernikePolynomialCoefficientsXds
+    from xradio.antenna_response_model.schema import ZPC_SCHEMA_VERSION
+
+    fits = [fit for fit in antenna_fits if fit["antenna"] in antennas]
+    first = fits[0]
+    frequency = np.array([row["frequency"] for row in rows])
+    max_radius = min(fit["radius"] for fit in fits) * frequency[0] / 1e9
+    provenance = {
+        "source": f"Holography of {first['source']}, {label}",
+        "start_time_mjd": float(first["start time"]),
+        "method": METHOD,
+        "radial_order": [row["order"] for row in rows],
+        "radial_order_rule": ORDER_RULE.format(max_condition=max_condition),
+        "max_radius_rule": MAX_RADIUS_RULE,
+        "pointing_offset_arcmin": {
+            fit["antenna"]: np.degrees(60 * fit["centre"]).tolist() for fit in fits
+        },
+    }
+    if "antennas" in rows[0]:
+        provenance["antennas_of_each_frequency"] = [row["antennas"] for row in rows]
+    model_xds = ZernikePolynomialCoefficientsXds(
+        frequency=frequency,
+        polarization=first["pol"],
+        coefficient=np.arange(rows[0][COEFFICIENTS].shape[1]),
+        ZERNIKE_POLYNOMIAL_COEFFICIENTS=np.array([row[COEFFICIENTS] for row in rows]),
+        ZERNIKE_RADIUS=np.full(frequency.size, first["diameter"] / 2),
+        schema_version=ZPC_SCHEMA_VERSION,
+        telescope_name=first["telescope"],
+        creator=creator,
+        data_groups={
+            "base": {
+                "coefficients": COEFFICIENTS,
+                "zernike_radius": "ZERNIKE_RADIUS",
+                "description": f"{description}, Zernike fit to holography",
+                "date": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3],
+            }
+        },
+        normalization="jones_beam_center",
+        dish_diameter=_quantity(first["diameter"], "m"),
+        max_radius_1ghz=_quantity(max_radius, "rad"),
+        antenna_names=antennas,
+        band=band,
+        model_method="holography",
+        provenance=provenance,
+    )
+    for name in (STANDARD_ERROR, ANTENNA_SCATTER):
+        if name in rows[0]:
+            model_xds[name] = (
+                model_xds[COEFFICIENTS].dims,
+                np.array([row[name] for row in rows]),
+            )
+    return model_xds
+
+
+def _quantity(value, units):
+    return {
+        "data": float(value),
+        "dims": [],
+        "attrs": {"units": units, "type": "quantity"},
+    }
+
+
+def write_antenna_response_models(models, arm_name, append):
+    """
+    Check the models and write them to an antenna response model store
+    Args:
+        models: Dictionary of datasets by node name
+        arm_name: Name of the .arm.zarr store
+        append: Add the models to an existing store, whose models and default model are kept
+
+    Returns:
+        The store, opened lazily
+    """
+    from xradio.antenna_response_model import check_arm, open_antenna_response_model
+
+    present, default_node = {}, next(iter(models))
+    if append:
+        arm_xdt = open_antenna_response_model(arm_name)
+        present = {name: node.to_dataset() for name, node in arm_xdt.children.items()}
+        default_node = arm_xdt.attrs["default_node"]
+        repeated = sorted(set(present) & set(models))
+        if repeated:
+            raise ValueError(f"{arm_name} already has the models {', '.join(repeated)}")
+
+    arm_xdt = xr.DataTree.from_dict(
+        {f"/{name}": model for name, model in (present | models).items()}
+    )
+    arm_xdt.attrs["default_node"] = default_node
+    check_arm(arm_xdt).expect()
+
+    if not append:
+        xr.DataTree(xr.Dataset(attrs=arm_xdt.attrs)).to_zarr(
+            arm_name, mode="w-", zarr_format=3, consolidated=False
+        )
+    for name, model in models.items():
+        encoding = {
+            variable: {"chunks": model[variable].shape}
+            | ({"_FillValue": None} if model[variable].dtype.kind == "f" else {})
+            for variable in model.variables
+        }
+        model.to_zarr(
+            arm_name,
+            group=name,
+            mode="w-",
+            zarr_format=3,
+            encoding=encoding,
+            consolidated=False,
+        )
+    zarr.consolidate_metadata(arm_name)
+    stored = open_antenna_response_model(arm_name)
+    check_arm(stored).expect()
+    return stored

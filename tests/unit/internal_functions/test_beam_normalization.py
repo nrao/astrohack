@@ -17,7 +17,8 @@ def test_parallel_hands_differ_in_phase(pol_axis, phase_difference):
     gains = np.array([3.0, 0.3j, -0.3, 2.0 * np.exp(1j * np.radians(phase_difference))])
     beam_grid = (gains[:, None, None] * pattern)[None]
 
-    normalized = _normalize_beam(beam_grid.copy(), 1, pol_axis, "test")
+    normalized, divisor = _normalize_beam(beam_grid.copy(), 1, pol_axis, "test")
 
     # The mean amplitude of the two parallel hands is 2.5
     np.testing.assert_allclose(normalized, beam_grid / 2.5, atol=1e-12)
+    np.testing.assert_allclose(divisor, 2.5)

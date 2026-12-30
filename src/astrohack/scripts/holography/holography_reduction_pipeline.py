@@ -177,6 +177,15 @@ def parse(pipeline_type: str, stages: list):
         help="Threshold on the sum of all panel screws in a panel in --screw-unit (default is %(default)s)",
     )
 
+    parser.add_argument(
+        "--on-axis-normalization",
+        action="store_true",
+        help=(
+            "Normalize the four correlations of each baseline with its on-axis visibilities, for beams in full "
+            "polarization. Needs calibrated cross hands."
+        ),
+    )
+
     return vars(parser.parse_args())
 
 

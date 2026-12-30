@@ -42,6 +42,7 @@ The pipeline has been written with a simple command line interface that expects 
                                          [--deviation-unit {km,mi,m,yd,ft,in,cm,mm,um,mils}] [--amplitude-colormap AMPLITUDE_COLORMAP]
                                          [--phase-like-colormap PHASE_LIKE_COLORMAP] [-u {km,mi,m,yd,ft,in,cm,mm,um,mils}]
                                          [--threshold THRESHOLD] [--combined_threshold COMBINED_THRESHOLD]
+                                         [--on-axis-normalization]
                                          filename [refant]
 
     Holography reduction pipeline
@@ -122,6 +123,9 @@ The pipeline has been written with a simple command line interface that expects 
                             Threshold above which to include panel screws in --screw-unit (default is 15.0)
       --combined_threshold COMBINED_THRESHOLD
                             Threshold on the sum of all panel screws in a panel in --screw-unit (default is 45.0)
+      --on-axis-normalization
+                            Normalize the four correlations of each baseline with its on-axis visibilities, for beams in
+                            full polarization. Needs calibrated cross hands.
 
 Calibration stage
 #################

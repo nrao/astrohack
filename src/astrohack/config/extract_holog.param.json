@@ -47,6 +47,9 @@
             "nullable": false,
             "allowed": ["linear", "gaussian"]
         },
+        "on_axis_normalization": {
+            "type": ["boolean"]
+        },
         "parallel":{
             "type":["boolean"]
         },

@@ -218,3 +218,23 @@ def test_noisy_frequency_is_left_out(tmp_path):
             arm_xdt[f"evla_holography_bad_{name}"].frequency,
             [2.055e9, 3.051e9, 3.055e9],
         )
+
+
+def test_frequency_with_lost_samples_is_left_out(tmp_path):
+    """Samples near the centre only give a low order, whose small errors do not show the missing terms"""
+    holog = str(tmp_path / "lost.holog.zarr")
+    _write_holog(holog, _true_beam(), noise=1.0e-3, reach=0.022)
+    for ant in OFFSETS:
+        group = zarr.open(f"{holog}/{ant}/ddi_1/map_0")
+        lost = np.hypot(*group["DIRECTIONAL_COSINES"][:].T) > 0.006
+        weight = group["WEIGHT"][:]
+        weight[lost, :2] = 0
+        group["WEIGHT"][:] = weight
+    arm_xdt = beam_model(
+        holog, max_radial_order=10, chan_group=1, row_width=4e6, label="lost"
+    )
+    for name in ("mean", "ea01", "ea02"):
+        np.testing.assert_allclose(
+            arm_xdt[f"evla_holography_lost_{name}"].frequency,
+            [2.051e9, 2.055e9, 3.055e9],
+        )

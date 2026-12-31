@@ -35,7 +35,7 @@ ORDER_RULE = (
     "the antennas. Terms of a higher order are 0. An antenna whose samples do not support this order is left out at "
     "this frequency, and so is one whose standard error is more than {max_error_ratio:g} times the median over the "
     "antennas. A frequency is left out if the median error of its antennas is more than {max_row_error_ratio:g} times "
-    "the median over the frequencies."
+    "the median over the frequencies, or if its order is more than 1 below the order at a lower frequency."
 )
 MAX_RADIUS_RULE = (
     "Smallest product of the radius and the frequency in GHz. The radius is the smallest of -P1(l), P99(l), -P1(m) "
@@ -260,6 +260,7 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
 
     mean_rows, antenna_rows = [], {}
     max_error = MAX_ROW_ERROR_RATIO * np.median([row[-1] for row in rows] or [0])
+    highest_order = 0
     for freq, order, used, values, errors, row_error in rows:
         if row_error > max_error:
             logger.warning(
@@ -267,6 +268,14 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
                 "the frequencies"
             )
             continue
+        # A map covers more wavelengths per diameter at a higher frequency, so a lower order means lost samples
+        if order < highest_order - 1:
+            logger.warning(
+                f"Leaving out {freq / 1e6:.0f} MHz, the samples support only radial order {order}, but order "
+                f"{highest_order} at a lower frequency"
+            )
+            continue
+        highest_order = max(highest_order, order)
         n_ant = len(used)
         deviation = np.abs(values - values.mean(axis=0)) ** 2
         common = {"frequency": freq, "order": order}

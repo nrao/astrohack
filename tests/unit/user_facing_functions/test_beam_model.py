@@ -39,8 +39,9 @@ def _true_beam():
     return beam
 
 
-def _write_holog(path, beam, noise, reach, half_raster=()):
-    """Raster of samples of the beam, multiplied from the left with an on-axis Jones matrix of each antenna"""
+def _write_holog(path, beam, noise, reach, half_raster=(), motion=0.0):
+    """Raster of samples of the beam, multiplied from the left with an on-axis Jones matrix of each antenna, whose
+    direction l changes by motion during each sample"""
     rng = np.random.default_rng(2)
     axis = np.linspace(-reach, reach, 33)
     lm = np.stack([a.ravel() for a in np.meshgrid(axis, axis)], axis=1)
@@ -53,8 +54,22 @@ def _write_holog(path, beam, noise, reach, half_raster=()):
             chan = frequency + 2.0e6 * np.arange(4)
             vis = np.empty((lm.shape[0], chan.size, 4), dtype=complex)
             for i_chan, freq in enumerate(chan):
-                directions = (lm - offset) * freq * DIAMETER / clight
-                jones = zernike_beam_terms(beam.shape[1], *directions.T) @ beam.T
+                jones = np.mean(
+                    [
+                        zernike_beam_terms(
+                            beam.shape[1],
+                            *(
+                                (lm + [step * motion, 0] - offset)
+                                * freq
+                                * DIAMETER
+                                / clight
+                            ).T,
+                        )
+                        @ beam.T
+                        for step in (np.linspace(-0.475, 0.475, 20) if motion else [0])
+                    ],
+                    axis=0,
+                )
                 vis[:, i_chan] = (on_axis @ jones.reshape(-1, 2, 2)).reshape(-1, 4)
             vis += noise * (
                 rng.normal(size=vis.shape) + 1j * rng.normal(size=vis.shape)
@@ -71,6 +86,7 @@ def _write_holog(path, beam, noise, reach, half_raster=()):
                     "VIS": (("time", "chan", "pol"), vis),
                     "WEIGHT": (("time", "chan", "pol"), np.ones(vis.shape)),
                     "DIRECTIONAL_COSINES": (("time", "lm"), lm),
+                    "BEAM_MOTION": (("time", "lm"), np.full(lm.shape, [motion, 0])),
                 },
                 coords={"time": np.arange(len(lm)), "chan": chan, "pol": POL},
                 attrs={"summary": {"general": general}},
@@ -137,6 +153,28 @@ def test_beam_model_returns_the_input_beam(tmp_path):
     )
     assert len(both.children) == 4
     assert both.attrs["default_node"] == "evla_s_holography_2015_mean"
+
+
+def test_motion_during_the_samples(tmp_path):
+    """An on-the-fly raster that moves by 0.3 lambda / D in each sample"""
+    beam = _true_beam()
+    holog = str(tmp_path / "fast.holog.zarr")
+    motion = 0.3 * clight / FREQUENCIES["ddi_1"] / DIAMETER
+    _write_holog(holog, beam, noise=1.0e-5, reach=0.022, motion=motion)
+
+    model_xds = beam_model(holog, max_radial_order=ORDER, label="fast")[
+        "evla_holography_fast_mean"
+    ].dataset
+    assert _beam_error(model_xds, beam, 1) < 3.0e-4
+
+    static = str(tmp_path / "static.holog.zarr")
+    xr.open_datatree(holog, engine="zarr").map_over_datasets(
+        lambda xds: xds.drop_vars("BEAM_MOTION", errors="ignore")
+    ).to_zarr(static, zarr_format=3)
+    model_xds = beam_model(static, max_radial_order=ORDER, label="static")[
+        "evla_holography_static_mean"
+    ].dataset
+    assert _beam_error(model_xds, beam, 1) > 5.0e-3
 
 
 def test_high_order_beam_is_centred(tmp_path):

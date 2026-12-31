@@ -27,7 +27,8 @@ COMA_ALONG_ELEVATION = 7  # OSA/ANSI index
 
 METHOD = (
     "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
-    "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels. The frequency is "
+    "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels, averaged over "
+    "the motion of the beam during each time sample. The frequency is "
     "the weighted mean of the data. Each antenna has one pointing offset for all windows, which puts the mean of the "
     "centres of the parallel hands at l = m = 0. "
     "Then C_j := (pi C_0)^-1 C_j."
@@ -119,7 +120,7 @@ def process_beam_model_chunk(beam_model_params):
 
 def _read_window(ddi_xdt, chan_group):
     """Samples of all maps of one DDI, averaged over groups of channels"""
-    lm, vis, weight, chan_weight = [], [], [], 0.0
+    lm, motion, vis, weight, chan_weight = [], [], [], [], 0.0
     for map_xdt in ddi_xdt.children.values():
         pol = (
             ["RR", "RL", "LR", "LL"]
@@ -135,6 +136,11 @@ def _read_window(ddi_xdt, chan_group):
         group_weight = np.add.reduceat(map_weight, first, axis=1)
         group_vis = np.add.reduceat(map_weight * map_vis, first, axis=1)
         lm.append(map_xds.DIRECTIONAL_COSINES.values)
+        motion.append(
+            map_xds.BEAM_MOTION.values
+            if "BEAM_MOTION" in map_xds
+            else np.zeros_like(lm[-1])
+        )
         vis.append(group_vis / np.where(group_weight > 0, group_weight, 1.0))
         weight.append(group_weight)
         chan_weight += map_weight.sum(axis=(0, 2))
@@ -142,6 +148,7 @@ def _read_window(ddi_xdt, chan_group):
     return {
         "pol": pol,
         "lm": np.concatenate(lm),
+        "motion": np.concatenate(motion),
         "vis": np.concatenate(vis),
         "weight": np.concatenate(weight),
         "freq": np.array(
@@ -183,9 +190,12 @@ def _frequency_rows(window, row_width):
 def _normal_equations(window, centre, diameter, order):
     equations = ZernikeNormalEquations(order)
     for i_chan, freq in enumerate(window["freq"]):
-        directions = (window["lm"] - centre) * freq * diameter / clight
+        scale = freq * diameter / clight
         equations.add(
-            *directions.T, window["vis"][:, i_chan], window["weight"][:, i_chan]
+            *((window["lm"] - centre) * scale).T,
+            window["vis"][:, i_chan],
+            window["weight"][:, i_chan],
+            window["motion"] * scale,
         )
     return equations
 

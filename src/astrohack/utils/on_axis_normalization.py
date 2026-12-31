@@ -8,8 +8,18 @@ ON_AXIS_INTENT = "CALIBRATE_PHASE"
 MAX_DIRECTION_DIFFERENCE = 1e-6  # rad
 
 
-def read_on_axis_dwells(ms_name, data_column, ddi, map_field, map_ants, ref_ants):
-    """Read the scans that observe the source of a map on axis, averaged over the channels
+def read_on_axis_dwells(
+    ms_name,
+    data_column,
+    ddi,
+    map_field,
+    map_ants,
+    ref_ants,
+    scans=None,
+    boresight_states=(),
+):
+    """Read the data that observe the source of a map on axis, averaged over the channels: the boresight dwells between
+    the rows of the map if it has them (ALMA), or else the scans for the phase calibration
 
     Args:
         ms_name (str): measurement set
@@ -18,9 +28,11 @@ def read_on_axis_dwells(ms_name, data_column, ddi, map_field, map_ants, ref_ants
         map_field (int): field of the map
         map_ants (list): ids of the mapping antennas
         ref_ants (list): ids of the reference antennas
+        scans (list): scans of the map, for the boresight dwells
+        boresight_states (list): state ids of the boresight dwells
 
     Returns:
-        dict: weighted sums of the visibilities and sums of the weights [row, pol], antennas, time and scan of each row
+        dict: weighted sums of the visibilities and sums of the weights [row, pol], antennas, time and dwell of each row
     """
     options = {
         "readonly": True,
@@ -28,10 +40,11 @@ def read_on_axis_dwells(ms_name, data_column, ddi, map_field, map_ants, ref_ants
         "ack": False,
     }
     ctb = ctables.table(f"{ms_name}::STATE", **options)
-    states = get_valid_state_ids(
+    states = list(boresight_states) or get_valid_state_ids(
         ctb.getcol("OBS_MODE").tolist(), ON_AXIS_INTENT, excluded_intents=()
     )
     ctb.close()
+    in_map = f"SCAN_NUMBER in {scans} and " if boresight_states else ""
     ctb = ctables.table(f"{ms_name}::FIELD", **options)
     direction = ctb.getcol("PHASE_DIR")[:, 0]
     ctb.close()
@@ -43,7 +56,7 @@ def read_on_axis_dwells(ms_name, data_column, ddi, map_field, map_ants, ref_ants
     map_ants, ref_ants = ([int(ant) for ant in ants] for ants in (map_ants, ref_ants))
     ctb = ctables.taql(
         f"select {data_column}, WEIGHT, FLAG, FLAG_ROW, ANTENNA1, ANTENNA2, TIME, SCAN_NUMBER from $table_obj "
-        f"where DATA_DESC_ID == {ddi} and STATE_ID in {states} and FIELD_ID in {fields.tolist()} and "
+        f"where DATA_DESC_ID == {ddi} and {in_map}STATE_ID in {states} and FIELD_ID in {fields.tolist()} and "
         f"((ANTENNA1 in {map_ants} and ANTENNA2 in {ref_ants}) or "
         f"(ANTENNA1 in {ref_ants} and ANTENNA2 in {map_ants}))"
     )
@@ -62,10 +75,20 @@ def read_on_axis_dwells(ms_name, data_column, ddi, map_field, map_ants, ref_ants
         "ant1": ctb.getcol("ANTENNA1"),
         "ant2": ctb.getcol("ANTENNA2"),
         "time": ctb.getcol("TIME"),
-        "scan": ctb.getcol("SCAN_NUMBER"),
+        "dwell": ctb.getcol("SCAN_NUMBER"),
     }
     ctb.close()
+    if boresight_states:
+        dwells["dwell"] = number_dwells(dwells["time"])
     return dwells
+
+
+def number_dwells(time):
+    """Number of the dwell of each row. A dwell ends where the next integration comes more than one step later"""
+    times, index = np.unique(time, return_inverse=True)
+    step = np.diff(times)
+    is_new = step > 1.5 * np.median(step) if step.size else step
+    return np.concatenate([[0], np.cumsum(is_new)])[index]
 
 
 def normalize_on_axis(
@@ -105,10 +128,10 @@ def normalize_on_axis(
     # The matrix of a sample is not known if one of its correlations is flagged
     flag = np.repeat(flag.any(axis=2, keepdims=True), 4, axis=2)
 
-    scans, scan_index = np.unique(dwells["scan"], return_inverse=True)
+    numbers, index = np.unique(dwells["dwell"], return_inverse=True)
     reference_time = dwells["time"].min()
-    dwell_time = np.bincount(scan_index, dwells["time"] - reference_time)
-    dwell_time /= np.bincount(scan_index)
+    dwell_time = np.bincount(index, dwells["time"] - reference_time)
+    dwell_time /= np.bincount(index)
     time = time - reference_time
 
     on_axis = {}
@@ -117,10 +140,10 @@ def normalize_on_axis(
             rows, is_reversed = _find_baseline(
                 dwells["ant1"], dwells["ant2"], map_ant, ref_ant
             )
-            total = np.zeros((scans.size, 4), dtype=complex)
-            weight = np.zeros((scans.size, 4))
-            np.add.at(total, scan_index[rows], dwells["vis"][rows][:, order])
-            np.add.at(weight, scan_index[rows], dwells["weight"][rows][:, order])
+            total = np.zeros((numbers.size, 4), dtype=complex)
+            weight = np.zeros((numbers.size, 4))
+            np.add.at(total, index[rows], dwells["vis"][rows][:, order])
+            np.add.at(weight, index[rows], dwells["weight"][rows][:, order])
             total[weight == 0] = np.nan
             matrix = (total / np.where(weight == 0, 1, weight)).reshape(-1, 2, 2)
             on_axis[map_ant, ref_ant] = _hermitian(matrix) if is_reversed else matrix
@@ -155,7 +178,7 @@ def normalize_on_axis(
         block[..., order] = vis.reshape(block.shape)
         vis_data[rows] = block
     logger.info(
-        f"Normalized {len(on_axis) - n_flagged} of {len(on_axis)} baselines with {scans.size} on-axis dwells"
+        f"Normalized {len(on_axis) - n_flagged} of {len(on_axis)} baselines with {numbers.size} on-axis dwells"
     )
     return vis_data, flag
 

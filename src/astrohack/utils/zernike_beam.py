@@ -10,6 +10,9 @@ from functools import lru_cache
 import numpy as np
 from scipy.special import eval_jacobi, jv
 
+# lambda / diameter. A motion of this size changes the beam by less than 1e-4 of its peak
+NEGLIGIBLE_MOTION = 0.02
+
 
 def n_zernike_terms(order):
     """Number of terms up to a radial order"""
@@ -103,6 +106,28 @@ def zernike_beam_terms(n_term, l_at, m_at):
     return terms
 
 
+def moving_beam_terms(n_term, l_at, m_at, motion):
+    """
+    Mean of zernike_beam_terms along the path of the beam during an integration
+    Args:
+        n_term: Number of terms, in the order of the OSA/ANSI index
+        l_at: Directions l at the middle of the integration
+        m_at: Directions m at the middle of the integration
+        motion: Changes of l and m from the start to the end of the integration [direction, 2]
+
+    Returns:
+        Mean transform [direction, term]
+    """
+    if np.max(np.hypot(*motion.T), initial=0.0) < NEGLIGIBLE_MOTION:
+        return zernike_beam_terms(n_term, l_at, m_at)
+    positions = np.stack([l_at, m_at])
+    nodes, weights = np.polynomial.legendre.leggauss(3)
+    return sum(
+        weight / 2 * zernike_beam_terms(n_term, *(positions + node / 2 * motion.T))
+        for node, weight in zip(nodes, weights, strict=True)
+    )
+
+
 def parallel_hand_centres(coefficients, step=0.04):
     """
     Maximum of the power of each parallel hand, from a parabola through 9 x 9 points about the axis
@@ -139,7 +164,7 @@ class ZernikeNormalEquations:
         self.power = np.zeros(4)
         self.n_sample = np.zeros(4, dtype=int)
 
-    def add(self, l_at, m_at, vis, weight):
+    def add(self, l_at, m_at, vis, weight, motion=None):
         """
         Add samples
         Args:
@@ -147,8 +172,11 @@ class ZernikeNormalEquations:
             m_at: Directions m [time]
             vis: Visibilities [time, 4]
             weight: Weights [time, 4]
+            motion: Changes of l and m during each integration [time, 2]
         """
-        terms = zernike_beam_terms(self.vector.shape[1], l_at, m_at)
+        if motion is None:
+            motion = np.zeros((len(l_at), 2))
+        terms = moving_beam_terms(self.vector.shape[1], l_at, m_at, motion)
         for i_pol in range(4):
             pol_vis, pol_weight = vis[:, i_pol], weight[:, i_pol]
             weighted_terms = terms.conj().T * pol_weight

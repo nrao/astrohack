@@ -21,6 +21,7 @@ ANTENNA_SCATTER = "COEFFICIENT_ANTENNA_SCATTER"
 
 CENTRE_TOLERANCE = 1e-4  # lambda / diameter
 MAX_ERROR_RATIO = 3
+MAX_ROW_ERROR_RATIO = 4
 
 METHOD = (
     "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
@@ -33,7 +34,8 @@ ORDER_RULE = (
     "Highest radial order for which the condition number of the fit is at most {max_condition:g}, in the median over "
     "the antennas. Terms of a higher order are 0. An antenna whose samples do not support this order is left out at "
     "this frequency, and so is one whose standard error is more than {max_error_ratio:g} times the median over the "
-    "antennas."
+    "antennas. A frequency is left out if the median error of its antennas is more than {max_row_error_ratio:g} times "
+    "the median over the frequencies."
 )
 MAX_RADIUS_RULE = (
     "Smallest product of the radius and the frequency in GHz. The radius is the smallest of -P1(l), P99(l), -P1(m) "
@@ -209,8 +211,7 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
     """
     max_condition = beam_model_params["max_condition"]
     n_term = n_zernike_terms(beam_model_params["max_radial_order"])
-    mean_rows, antenna_rows = [], {}
-    frequency_rows = {}
+    rows, frequency_rows = [], {}
     for fit in antenna_fits:
         for row, (freq, equation) in fit["fits"].items():
             frequency_rows.setdefault(row, {})[fit["antenna"]] = freq, equation
@@ -255,6 +256,17 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
             used = [ant for ant in used if ant not in noisy]
             values, errors = values[good], errors[good]
             freq = np.median([antenna_equations[ant][0] for ant in used])
+        rows.append((freq, order, used, values, errors, np.median(total_error[good])))
+
+    mean_rows, antenna_rows = [], {}
+    max_error = MAX_ROW_ERROR_RATIO * np.median([row[-1] for row in rows] or [0])
+    for freq, order, used, values, errors, row_error in rows:
+        if row_error > max_error:
+            logger.warning(
+                f"Leaving out {freq / 1e6:.0f} MHz, the errors are more than {MAX_ROW_ERROR_RATIO} times the median over "
+                "the frequencies"
+            )
+            continue
         n_ant = len(used)
         deviation = np.abs(values - values.mean(axis=0)) ** 2
         common = {"frequency": freq, "order": order}
@@ -314,7 +326,9 @@ def _create_dataset(
         "method": METHOD,
         "radial_order": [row["order"] for row in rows],
         "radial_order_rule": ORDER_RULE.format(
-            max_condition=max_condition, max_error_ratio=MAX_ERROR_RATIO
+            max_condition=max_condition,
+            max_error_ratio=MAX_ERROR_RATIO,
+            max_row_error_ratio=MAX_ROW_ERROR_RATIO,
         ),
         "max_radius_rule": MAX_RADIUS_RULE,
         "pointing_offset_arcmin": {

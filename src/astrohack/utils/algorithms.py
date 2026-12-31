@@ -647,3 +647,32 @@ def encoders_follow_offsets(time, encoder, pointing_offset):
         for values in (position, offset)
     )
     return bool(np.sum(position * offset) > np.sum(offset**2) / 2)
+
+
+def encoder_errors(time, encoder, direction, order=5, n_iterations=20):
+    """Distance on the sky between the positions of the encoders and the directions of the raster
+
+    The slow changes, which are the pointing model, are removed with a polynomial in time through the samples in which
+    the antenna follows the raster.
+
+    Args:
+        time (numpy.ndarray): times of the pointing data [s]
+        encoder (numpy.ndarray): azimuth and elevation of the encoders (time, 2) [rad]
+        direction (numpy.ndarray): azimuth and elevation of the raster (time, 2) [rad]
+        order (int): order of the polynomial
+        n_iterations (int): number of fits
+
+    Returns:
+        numpy.ndarray: distance of each sample [rad]
+    """
+    error = np.angle(np.exp(1j * (encoder - direction)))
+    error[:, 0] *= np.cos(direction[:, 1])
+    smooth = np.polynomial.chebyshev.chebvander(
+        2 * (time - time.min()) / max(np.ptp(time), 1) - 1, order
+    )
+    follows = np.ones(time.size, dtype=bool)
+    for _ in range(n_iterations):
+        slow = smooth @ np.linalg.lstsq(smooth[follows], error[follows], rcond=None)[0]
+        distance = np.hypot(*(error - slow).T)
+        follows = distance <= 4 * np.median(distance)
+    return distance

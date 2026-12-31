@@ -11,6 +11,7 @@ from astrohack.utils.constants import clight
 from astrohack.utils.text import create_dataset_label
 from astrohack.utils.zernike_beam import (
     ZernikeNormalEquations,
+    add_aperture_phase,
     n_zernike_terms,
     parallel_hand_centres,
 )
@@ -22,6 +23,7 @@ ANTENNA_SCATTER = "COEFFICIENT_ANTENNA_SCATTER"
 CENTRE_TOLERANCE = 1e-4  # lambda / diameter
 MAX_ERROR_RATIO = 3
 MAX_ROW_ERROR_RATIO = 4
+COMA_ALONG_ELEVATION = 7  # OSA/ANSI index
 
 METHOD = (
     "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
@@ -37,6 +39,12 @@ ORDER_RULE = (
     "antennas. A frequency is left out if the median error of its antennas is more than {max_row_error_ratio:g} times "
     "the median over the frequencies, or if its order is more than 1 below the order at a lower frequency. These rules "
     "apply to each holography, and the model of an antenna is the mean over the holographies."
+)
+ELEVATION_RULE = (
+    "The illumination of each antenna at the elevation E0 of the centre of its raster is multiplied by "
+    "exp(2 pi i / lambda s (cos E - cos E0) Z_7), with s = {elevation_coma:g} mm and the normalized coma Z_7, and "
+    "fitted again with the same terms, with the mean of the centres of the parallel hands at l = m = 0. The standard "
+    "errors are those of the fit at E0, without the error of s."
 )
 MAX_RADIUS_RULE = (
     "Smallest product of the radius and the frequency in GHz. The radius is the smallest of -P1(l), P99(l), -P1(m) "
@@ -91,6 +99,7 @@ def process_beam_model_chunk(beam_model_params):
         "telescope": general["telescope name"],
         "start time": general["start time"],
         "source": general["source"],
+        "elevation": general["az el info"]["center"][1],
         "diameter": diameter,
         "pol": next(iter(windows.values()))["pol"],
         "centre": centre,
@@ -337,6 +346,11 @@ def create_beam_models(holography_fits, beam_model_params, creator):
     holography_rows = [
         _solve_rows(fits, max_condition, n_term) for fits in holography_fits
     ]
+    elevations = None
+    if beam_model_params["elevation_coma"] is not None:
+        elevations = np.radians(sorted(beam_model_params["elevations"]))
+        for fits, rows in zip(holography_fits, holography_rows, strict=True):
+            _add_elevations(rows, fits, elevations, beam_model_params["elevation_coma"])
     row_width = min(fit["row width"] for fits in holography_fits for fit in fits)
     first = holography_fits[0][0]
     holography_fits = [
@@ -374,7 +388,7 @@ def create_beam_models(holography_fits, beam_model_params, creator):
     prefix = "_".join(
         part.lower() for part in (first["telescope"], band, "holography", label) if part
     )
-    arguments = (holography_fits, band, label, max_condition, creator)
+    arguments = (holography_fits, band, label, elevations, beam_model_params, creator)
     antennas = sorted(antenna_rows)
     models = {
         f"{prefix}_mean": _create_dataset(
@@ -389,8 +403,34 @@ def create_beam_models(holography_fits, beam_model_params, creator):
     return models
 
 
+def _add_elevations(rows, fits, elevations, elevation_coma):
+    """Replace the coefficients of each antenna by those at each elevation [elevation, 4, term]"""
+    raster_elevation = {fit["antenna"]: fit["elevation"] for fit in fits}
+    for row in rows:
+        phase = 2 * np.pi * row["frequency"] / clight * elevation_coma * 1e-3
+        for ant, (value, error) in row["antennas"].items():
+            jones = value.reshape(2, 2, -1)
+            change = np.cos(elevations) - np.cos(raster_elevation[ant])
+            values = [
+                add_aperture_phase(jones, COMA_ALONG_ELEVATION, phase * step)
+                for step in change
+            ]
+            row["antennas"][ant] = (
+                np.reshape(values, (len(elevations), *value.shape)),
+                np.repeat(error[None], len(elevations), axis=0),
+            )
+
+
 def _create_dataset(
-    rows, antennas, description, holography_fits, band, label, max_condition, creator
+    rows,
+    antennas,
+    description,
+    holography_fits,
+    band,
+    label,
+    elevations,
+    beam_model_params,
+    creator,
 ):
     """Antenna response model dataset of the rows, one for each frequency"""
     from xradio.antenna_response_model import ZernikePolynomialCoefficientsXds
@@ -411,7 +451,7 @@ def _create_dataset(
         "method": METHOD,
         "radial_order": [row["order"] for row in rows],
         "radial_order_rule": ORDER_RULE.format(
-            max_condition=max_condition,
+            max_condition=beam_model_params["max_condition"],
             max_error_ratio=MAX_ERROR_RATIO,
             max_row_error_ratio=MAX_ROW_ERROR_RATIO,
         ),
@@ -420,6 +460,7 @@ def _create_dataset(
             {
                 "source": fits[0]["source"],
                 "start_time_mjd": float(fits[0]["start time"]),
+                "elevation_deg": float(np.degrees(fits[0]["elevation"])),
                 "pointing_offset_arcmin": {
                     fit["antenna"]: np.degrees(60 * fit["centre"]).tolist()
                     for fit in fits
@@ -430,12 +471,26 @@ def _create_dataset(
     }
     if "antennas" in rows[0]:
         provenance["antennas_of_each_frequency"] = [row["antennas"] for row in rows]
+    coefficients, *deviations = (
+        np.array([row[name] for row in rows])
+        for name in (COEFFICIENTS, STANDARD_ERROR, ANTENNA_SCATTER)
+        if name in rows[0]
+    )
+    radius = np.full(frequency.size, first["diameter"] / 2)
+    if elevations is not None:
+        provenance["elevation_rule"] = ELEVATION_RULE.format(
+            elevation_coma=beam_model_params["elevation_coma"]
+        )
+        coefficients = np.moveaxis(coefficients, 1, 0)
+        deviations = [np.moveaxis(values, 1, 0) for values in deviations]
+        radius = np.tile(radius, (len(elevations), 1))
     model_xds = ZernikePolynomialCoefficientsXds(
         frequency=frequency,
         polarization=first["pol"],
-        coefficient=np.arange(rows[0][COEFFICIENTS].shape[1]),
-        ZERNIKE_POLYNOMIAL_COEFFICIENTS=np.array([row[COEFFICIENTS] for row in rows]),
-        ZERNIKE_RADIUS=np.full(frequency.size, first["diameter"] / 2),
+        coefficient=np.arange(coefficients.shape[-1]),
+        ZERNIKE_POLYNOMIAL_COEFFICIENTS=coefficients,
+        ZERNIKE_RADIUS=radius,
+        elevation=elevations,
         schema_version=ZPC_SCHEMA_VERSION,
         telescope_name=first["telescope"],
         creator=creator,
@@ -455,12 +510,10 @@ def _create_dataset(
         model_method="holography",
         provenance=provenance,
     )
-    for name in (STANDARD_ERROR, ANTENNA_SCATTER):
-        if name in rows[0]:
-            model_xds[name] = (
-                model_xds[COEFFICIENTS].dims,
-                np.array([row[name] for row in rows]),
-            )
+    for name, values in zip(
+        (STANDARD_ERROR, ANTENNA_SCATTER)[: len(deviations)], deviations, strict=True
+    ):
+        model_xds[name] = (model_xds[COEFFICIENTS].dims, values)
     return model_xds
 
 

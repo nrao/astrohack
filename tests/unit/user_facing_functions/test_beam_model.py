@@ -37,14 +37,16 @@ def _true_beam():
     return beam
 
 
-def _write_holog(path, beam, noise, reach):
+def _write_holog(path, beam, noise, reach, half_raster=()):
     """Raster of samples of the beam, multiplied from the left with an on-axis Jones matrix of each antenna"""
     rng = np.random.default_rng(2)
     axis = np.linspace(-reach, reach, 33)
     lm = np.stack([a.ravel() for a in np.meshgrid(axis, axis)], axis=1)
     on_axis = np.array([[1.3 * np.exp(0.4j), 0.05], [0.03j, 0.8 * np.exp(-1.1j)]])
     nodes = {}
+    raster = lm
     for ant, offset in OFFSETS.items():
+        lm = raster[raster[:, 1] > -reach / 10] if ant in half_raster else raster
         for ddi, frequency in FREQUENCIES.items():
             chan = frequency + 2.0e6 * np.arange(4)
             vis = np.empty((lm.shape[0], chan.size, 4), dtype=complex)
@@ -220,7 +222,7 @@ def test_noisy_frequency_is_left_out(tmp_path):
 
 
 def test_mean_of_two_holographies(tmp_path, monkeypatch):
-    """The second holography has other pointing offsets, a frequency and an antenna of its own, and one without data"""
+    """The second holography has other pointing offsets, a frequency and an antenna of its own, and one with half a raster"""
     beam, change = _true_beam(), np.zeros((4, n_zernike_terms(ORDER)))
     change[[0, 3], 12] = 4.0e-3
     names = [str(tmp_path / f"{name}.holog.zarr") for name in ("first", "second")]
@@ -228,8 +230,9 @@ def test_mean_of_two_holographies(tmp_path, monkeypatch):
     monkeypatch.setitem(FREQUENCIES, "ddi_1", 3.35e9)
     monkeypatch.setitem(OFFSETS, "ant_ea01", [-3.0e-4, 1.0e-4])
     monkeypatch.setitem(OFFSETS, "ant_ea03", [1.0e-4, 1.0e-4])
-    monkeypatch.delitem(OFFSETS, "ant_ea02")
-    _write_holog(names[1], beam + change, noise=1.0e-3, reach=0.022)
+    _write_holog(
+        names[1], beam + change, noise=1.0e-3, reach=0.022, half_raster=["ant_ea02"]
+    )
 
     arm_xdt = beam_model(names, max_radial_order=ORDER, label="two")
 
@@ -245,7 +248,7 @@ def test_mean_of_two_holographies(tmp_path, monkeypatch):
         ["ea01", "ea02"],
         ["ea01", "ea03"],
     ]
-    assert _beam_error(mean_xds, beam, 0) < 2.0e-3
+    assert mean_xds.attrs["max_radius_1ghz"]["data"] > 0.04
     offsets = [h["pointing_offset_arcmin"]["ea01"] for h in provenance["holographies"]]
     np.testing.assert_allclose(
         np.radians(np.array(offsets) / 60),

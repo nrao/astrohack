@@ -1,0 +1,4 @@
+[console_scripts]
+baseline-reduction-pipeline = astrohack.scripts.baseline.baseline_reduction_pipeline:main
+beamcut-reduction-pipeline = astrohack.scripts.beamcuts.beamcut_reduction_pipeline:main
+holography-reduction-pipeline = astrohack.scripts.holography.holography_reduction_pipeline:main

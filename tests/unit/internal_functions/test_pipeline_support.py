@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from astrohack.utils.pipeline_support import (
+    basic_holography_parser,
     fetch_ms_metadata_for_holography,
     find_scanning_antennas,
     keep_on_the_fly_data,
@@ -214,3 +215,10 @@ def test_off_source_flags_of_on_the_fly_raster():
         keep_on_the_fly_data(with_stops + others, scanning, mapping_scans, [4, 7])
         == with_stops + others
     )
+
+
+@pytest.mark.parametrize("option, value", [("all", "all"), ("3", 3)])
+def test_number_of_baselines_to_average(option, value):
+    parser = basic_holography_parser("holography", ["calibration"])
+    arguments = parser.parse_args(["data.ms", "--baseline-average-nearest", option])
+    assert arguments.baseline_average_nearest == value

@@ -87,7 +87,7 @@ The pipeline has been written with a simple command line interface that expects 
       -f HOLOGRAPHY_FIELD, --holography-field HOLOGRAPHY_FIELD
                             Field Id or name containing holography data (default is to determine it from data)
       --baseline-average-nearest BASELINE_AVERAGE_NEAREST
-                            Number of baselines to average for each mapping antenna (default is 1)
+                            Number of baselines to average for each mapping antenna, or all (default is 1)
       --pointing-interpolation-method {linear,gaussian}
                             Interpolation method to use for matching pointing and visibilities, default is linear
       --grid-size GRID_SIZE

@@ -604,8 +604,8 @@ def basic_holography_parser(pipeline_type: str, stage_choices: list):
     parser.add_argument(
         "--baseline-average-nearest",
         default=1,
-        type=int,
-        help="Number of baselines to average for each mapping antenna (default is %(default)s)",
+        type=lambda value: value if value == "all" else int(value),
+        help="Number of baselines to average for each mapping antenna, or all (default is %(default)s)",
     )
 
     parser.add_argument(

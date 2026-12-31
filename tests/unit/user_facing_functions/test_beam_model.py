@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -5,6 +7,7 @@ import zarr
 
 from astrohack import __version__
 from astrohack.beam_model import beam_model
+from astrohack.core import beam_model as core_beam_model
 from astrohack.utils.constants import clight
 from astrohack.utils.zernike_beam import (
     n_zernike_terms,
@@ -316,6 +319,29 @@ def test_mean_of_two_holographies(tmp_path, monkeypatch):
         [[2.0e-4, -1.0e-4], [-3.0e-4, 1.0e-4]],
         atol=1.0e-5,
     )
+
+
+def test_mean_of_each_antenna_type(tmp_path, monkeypatch):
+    names = {"VLA": "ea01", "ALMA DV": "ea02"}
+    monkeypatch.setattr(
+        core_beam_model,
+        "get_proper_telescope",
+        lambda _, ant: SimpleNamespace(
+            diameter=DIAMETER, name={ant: kind for kind, ant in names.items()}[ant]
+        ),
+    )
+    holog = str(tmp_path / "types.holog.zarr")
+    _write_holog(holog, _true_beam(), noise=1.0e-3, reach=0.022)
+    arm_xdt = beam_model(holog, max_radial_order=ORDER, label="types")
+    for kind, name in (("vla", "ea01"), ("dv", "ea02")):
+        mean, single = (
+            arm_xdt[f"evla_holography_types_{node}"].dataset
+            for node in (f"{kind}_mean", name)
+        )
+        assert mean.attrs["antenna_names"] == [name]
+        np.testing.assert_array_equal(
+            mean.ZERNIKE_POLYNOMIAL_COEFFICIENTS, single.ZERNIKE_POLYNOMIAL_COEFFICIENTS
+        )
 
 
 def test_models_with_an_elevation_axis(tmp_path):

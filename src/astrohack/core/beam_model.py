@@ -78,9 +78,8 @@ def process_beam_model_chunk(beam_model_params):
     general = next(iter(ant_xdt[ddi_keys[0]].children.values())).attrs["summary"][
         "general"
     ]
-    diameter = get_proper_telescope(
-        general["telescope name"], general["antenna name"]
-    ).diameter
+    telescope = get_proper_telescope(general["telescope name"], general["antenna name"])
+    diameter = telescope.diameter
     windows = {
         key: _read_window(ant_xdt[key], beam_model_params["chan_group"])
         for key in ddi_keys
@@ -98,6 +97,7 @@ def process_beam_model_chunk(beam_model_params):
     return {
         "antenna": general["antenna name"],
         "telescope": general["telescope name"],
+        "antenna type": telescope.name,
         "start time": general["start time"],
         "source": general["source"],
         "elevation": general["az el info"]["center"][1],
@@ -349,7 +349,7 @@ def create_beam_models(holography_fits, beam_model_params, creator):
         creator: Name and version of the software
 
     Returns:
-        Dictionary of antenna response model datasets by node name, the mean model first
+        Dictionary of antenna response model datasets by node name, first the mean model of each type of antenna
     """
     max_condition = beam_model_params["max_condition"]
     n_term = n_zernike_terms(beam_model_params["max_radial_order"])
@@ -367,23 +367,34 @@ def create_beam_models(holography_fits, beam_model_params, creator):
         [fit for fit in fits if any(fit["antenna"] in row["antennas"] for row in rows)]
         for fits, rows in zip(holography_fits, holography_rows, strict=True)
     ]
-    mean_rows, antenna_rows = [], {}
+    antenna_types = {
+        fit["antenna"]: fit["antenna type"] for fits in holography_fits for fit in fits
+    }
+    mean_rows, antenna_rows = {}, {}
     for row in _merge_rows(holography_rows, row_width):
-        values, errors = (
-            np.array(part) for part in zip(*row["antennas"].values(), strict=True)
-        )
-        n_ant = len(values)
-        deviation = np.abs(values - values.mean(axis=0)) ** 2
         common = {"frequency": row["frequency"], "order": row["order"]}
-        mean_rows.append(
-            common
-            | {
-                "antennas": list(row["antennas"]),
-                COEFFICIENTS: values.mean(axis=0),
-                STANDARD_ERROR: np.sqrt(np.sum(errors**2, axis=0)) / n_ant,
-                ANTENNA_SCATTER: np.sqrt(deviation.sum(axis=0) / max(n_ant - 1, 1)),
+        for antenna_type in sorted(set(antenna_types.values())):
+            of_type = {
+                ant: fit
+                for ant, fit in row["antennas"].items()
+                if antenna_types[ant] == antenna_type
             }
-        )
+            if not of_type:
+                continue
+            values, errors = (
+                np.array(part) for part in zip(*of_type.values(), strict=True)
+            )
+            n_ant = len(values)
+            deviation = np.abs(values - values.mean(axis=0)) ** 2
+            mean_rows.setdefault(antenna_type, []).append(
+                common
+                | {
+                    "antennas": list(of_type),
+                    COEFFICIENTS: values.mean(axis=0),
+                    STANDARD_ERROR: np.sqrt(np.sum(errors**2, axis=0)) / n_ant,
+                    ANTENNA_SCATTER: np.sqrt(deviation.sum(axis=0) / max(n_ant - 1, 1)),
+                }
+            )
         for ant, (value, error) in row["antennas"].items():
             antenna_rows.setdefault(ant, []).append(
                 common | {COEFFICIENTS: value, STANDARD_ERROR: error}
@@ -400,11 +411,16 @@ def create_beam_models(holography_fits, beam_model_params, creator):
     )
     arguments = (holography_fits, band, label, elevations, beam_model_params, creator)
     antennas = sorted(antenna_rows)
-    models = {
-        f"{prefix}_mean": _create_dataset(
-            mean_rows, antennas, f"Mean over {len(antennas)} antennas", *arguments
+    models = {}
+    for antenna_type, rows in mean_rows.items():
+        name, kind = f"{prefix}_mean", ""
+        if len(mean_rows) > 1:
+            kind = antenna_type.split()[-1] + " "
+            name = f"{prefix}_{kind.strip().lower()}_mean"
+        of_type = [ant for ant in antennas if antenna_types[ant] == antenna_type]
+        models[name] = _create_dataset(
+            rows, of_type, f"Mean over {len(of_type)} {kind}antennas", *arguments
         )
-    }
     if beam_model_params["antenna_models"]:
         for ant in antennas:
             models[f"{prefix}_{ant}"] = _create_dataset(

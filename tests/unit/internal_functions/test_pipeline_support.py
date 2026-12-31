@@ -7,6 +7,7 @@ import pytest
 from astrohack.utils.pipeline_support import (
     fetch_ms_metadata_for_holography,
     find_scanning_antennas,
+    keep_on_the_fly_data,
     median_delays,
     rank_reference_antennas,
 )
@@ -174,3 +175,42 @@ def test_delays_with_interference():
     result = median_delays(delays, flags, spws, antennas, [[2, 3, 4, 5, 6], [7, 8]])
     np.testing.assert_array_equal(np.isnan(result), flags)
     np.testing.assert_allclose(result[~flags], truth[~flags], atol=0.05)
+
+
+def _off_source(antenna, first, last):
+    return (
+        f"antenna='{antenna}&&*' timerange='2025/06/02/{first}~2025/06/02/{last}' "
+        "reason='ANTENNA_NOT_ON_SOURCE'"
+    )
+
+
+def test_off_source_flags_of_on_the_fly_raster():
+    """Scans 5 and 6 of 60 s each are the raster, ea03 tracks the source and ea04 has no flags"""
+    day = 60828 * 86400.0
+    mapping_scans = {5: (day + 60, day + 120), 6: (day + 180, day + 240)}
+    focus = _off_source("ea01", "00:01:00.0", "00:04:00.0").replace(
+        "ANTENNA_NOT_ON_SOURCE", "FOCUS_ERROR"
+    )
+    others = [focus, _off_source("ea03", "00:01:10.0", "00:01:20.0")]
+    scanning = {"ea01", "ea02", "ea04"}
+
+    on_the_fly = [
+        _off_source(antenna, "00:00:50.0", "00:03:59.5") for antenna in ("ea01", "ea02")
+    ]
+    assert (
+        keep_on_the_fly_data(on_the_fly + others, scanning, mapping_scans, [4, 7])
+        == [f"{command} scan='4,7'" for command in on_the_fly] + others
+    )
+    assert (
+        keep_on_the_fly_data(on_the_fly + others, scanning, mapping_scans, []) == others
+    )
+
+    with_stops = [
+        _off_source(antenna, f"00:01:{second}.0", f"00:01:{second + 3}.0")
+        for antenna in ("ea01", "ea02", "ea04")
+        for second in range(10, 60, 10)
+    ]
+    assert (
+        keep_on_the_fly_data(with_stops + others, scanning, mapping_scans, [4, 7])
+        == with_stops + others
+    )

@@ -1,6 +1,7 @@
 import argparse
 import inspect
 import pathlib
+import re
 import shutil
 import time
 from collections.abc import Callable
@@ -294,7 +295,6 @@ def asdm_test_and_import(
                         "savecmds": True,
                         "outfile": f"{param_dict['ms_name']}.online-flags.txt",
                         "with_pointing_correction": True,
-                        "applyflags": True,
                     }
                 )
 
@@ -303,12 +303,92 @@ def asdm_test_and_import(
                 base_param_dict,
                 msger,
             )
+            if for_holography:
+                apply_online_flags(
+                    param_dict["ms_name"], base_param_dict["outfile"], msger
+                )
         else:
             msger.one_liner("ASDM already imported, skipping import.")
     else:
         param_dict["ms_name"] = param_dict["filename"]
 
     return param_dict
+
+
+def keep_on_the_fly_data(
+    commands: list, scanning: set, mapping_scans: dict, other_scans: list
+) -> list:
+    """
+    Leave out the flags ANTENNA_NOT_ON_SOURCE in the mapping scans of an on-the-fly raster, in which they cover all the
+    data of most scanning antennas. In a raster with stops they mark the motion from one point to the next.
+    :param commands: Online flags of importasdm
+    :param scanning: Names of the antennas that scan the beam
+    :param mapping_scans: Scan number: first and last time [MJD, s]
+    :param other_scans: Scan numbers outside of the raster
+    :return: Flag commands
+    """
+    start, end = np.array(list(mapping_scans.values())).T
+    time_off_source = dict.fromkeys(scanning, 0.0)
+    off_source = []
+    for i_command, command in enumerate(commands):
+        antenna = re.search(r"antenna='(\w+)", command)[1]
+        if "ANTENNA_NOT_ON_SOURCE" in command and antenna in scanning:
+            first, last = (
+                _online_flag_time(time_str)
+                for time_str in re.search(r"timerange='([^']+)'", command)[1].split("~")
+            )
+            overlap = np.minimum(last, end) - np.maximum(first, start)
+            time_off_source[antenna] += np.sum(np.maximum(overlap, 0))
+            off_source.append(i_command)
+
+    if (
+        not off_source
+        or np.median(list(time_off_source.values())) < np.sum(end - start) / 2
+    ):
+        return commands
+    selection = f" scan='{','.join(map(str, other_scans))}'"
+    return [
+        command + selection if i_command in off_source else command
+        for i_command, command in enumerate(commands)
+        if other_scans or i_command not in off_source
+    ]
+
+
+def _online_flag_time(time_str):
+    day, time_of_day = time_str.rsplit("/", 1)
+    time = np.datetime64(f"{day.replace('/', '-')}T{time_of_day}")
+    return (time - np.datetime64("1858-11-17")) / np.timedelta64(1, "s")
+
+
+def apply_online_flags(ms_name: str, flag_file: str, msger: MessageBoard):
+    import casatools
+
+    msmd = casatools.msmetadata()
+    msmd.open(ms_name)
+    names = msmd.antennanames()
+    mapping_scans = {
+        int(scan): (np.min(times), np.max(times))
+        for scan in msmd.scansforintent("*MAP*ON_SOURCE")
+        for times in [msmd.timesforscan(int(scan))]
+    }
+    other_scans = [int(s) for s in msmd.scannumbers() if s not in mapping_scans]
+    msmd.done()
+
+    commands = pathlib.Path(flag_file).read_text().splitlines()
+    if mapping_scans:
+        times = np.array(list(mapping_scans.values()))
+        is_moving = find_scanning_antennas(
+            ms_name, len(names), (float(np.min(times)), float(np.max(times)))
+        )
+        scanning = {
+            name for name, moving in zip(names, is_moving, strict=True) if moving
+        }
+        commands = keep_on_the_fly_data(commands, scanning, mapping_scans, other_scans)
+    run_casatask(
+        "flagdata",
+        {"vis": ms_name, "mode": "list", "inpfile": commands, "flagbackup": False},
+        msger,
+    )
 
 
 def get_time_string_from_dict(time_dict, qa):

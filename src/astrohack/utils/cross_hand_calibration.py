@@ -7,6 +7,9 @@ import toolviper.utils.logger as logger
 
 from astrohack.utils.pipeline_support import MessageBoard, run_casatask
 
+# An error of 2 % in a channel. Leakages from data with strong interference are below this.
+MIN_LEAKAGE_SNR = 50
+
 # Right ascension and declination [deg] of the calibrators
 _STANDARDS = {
     "3C84": (49.95067, 41.51170),
@@ -284,6 +287,7 @@ def solve_cross_hands(
             "poltype": "Df",
             "solint": "inf",
             "combine": "scan,field",
+            "minsnr": MIN_LEAKAGE_SNR,
             "gaintable": gaintable,
             "spwmap": spwmap,
             "interp": interp,

@@ -715,13 +715,13 @@ def _match_visibilities_to_time_bins(
 
 
 def _get_time_samples(time_vis):
-    """Sample three values for time vis and cooresponding indices. Values are sammpled as (first, middle, last)
+    """Sample three values for time vis. Values are sampled as (first, middle, last)
 
     Args:
         time_vis (numpy.ndarray): a list of visibility times
 
     Returns:
-        numpy.ndarray, list: a select subset of visibility times (first, middle, last)
+        numpy.ndarray: a select subset of visibility times (first, middle, last)
     """
 
     n_time_vis = time_vis.shape[0]
@@ -729,7 +729,7 @@ def _get_time_samples(time_vis):
     middle = int(n_time_vis // 2)
     indices = [0, middle, n_time_vis - 1]
 
-    return np.take(time_vis, indices), indices
+    return np.take(time_vis, indices)
 
 
 def _create_holog_file(
@@ -788,20 +788,13 @@ def _create_holog_file(
 
             time_vis_days = ant_time_vis / (3600 * 24)
             astro_time_vis = astropy.time.Time(time_vis_days, format="mjd")
-            time_samples, indicies = _get_time_samples(astro_time_vis)
+            time_samples = _get_time_samples(astro_time_vis)
             coords = {"time": ant_time_vis, "chan": chan, "pol": pol}
-
-            chosen_key = "DIRECTIONAL_COSINES"
-            direction = np.take(
-                pnt_xds[chosen_key].values,
-                indicies,
-                axis=0,
-            )
 
             parallactic_samples = calculate_parallactic_angle_chunk(
                 time_samples=time_samples,
                 observing_location=observing_location[map_ant_index],
-                direction=direction,
+                direction=np.tile(gen_info["phase center"], (len(time_samples), 1)),
             )
 
             xds = xr.Dataset()
@@ -817,7 +810,7 @@ def _create_holog_file(
             )
 
             xds["DIRECTIONAL_COSINES"] = xr.DataArray(
-                pnt_xds[chosen_key].values[valid_data, ...],
+                pnt_xds["DIRECTIONAL_COSINES"].values[valid_data, ...],
                 dims=["time", "lm"],
             )
 
@@ -1014,7 +1007,7 @@ def _get_az_el_characteristics(pnt_map_xds, valid_data):
     lmquart = lmmid // 2
     ilow = lmmid - lmquart
     iupper = lmmid + lmquart + 1
-    ic = np.argmin((lm[ilow:iupper, 0] ** 2 + lm[ilow:iupper, 1]) ** 2) + ilow
+    ic = np.argmin(lm[ilow:iupper, 0] ** 2 + lm[ilow:iupper, 1] ** 2) + ilow
     center_az_el = az_el[ic]
     az_el_info = {
         "center": center_az_el.tolist(),

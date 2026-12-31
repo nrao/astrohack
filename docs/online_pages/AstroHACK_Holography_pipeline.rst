@@ -260,6 +260,20 @@ After calibration the pipeline then proceeds to run AstroHACK's functions:
 
 #. Optionally ``beam_model`` (``--products beam-model`` or ``--products all``) fits Zernike models of the full Jones beam to the samples on the sky and writes them to an ``.arm.zarr`` store in the antenna response model schema of XRADIO. ``astrohack.beam_model`` also accepts a list of ``.holog.zarr`` files and gives the mean of the holographies. With ``--products beam-model`` the pipeline ends here. This needs a version of XRADIO with ``xradio.antenna_response_model``.
 
+   For models in full polarization, from an S-band holography with 3C147 and a scan of 3C138 or 3C286:
+
+   .. code-block::
+
+      holography-reduction-pipeline <ASDM> --calibrate-cross-hands --on-axis-normalization --baseline-average-nearest all --products beam-model --row-width 16e6 --band S
+
+   The mean of several holographies, and models with an elevation axis:
+
+   .. code-block::
+
+      from astrohack import beam_model
+
+      beam_model(["first.holog.zarr", "second.holog.zarr"], "mean.arm.zarr", band="S", row_width=16e6, elevation_coma=1.29)
+
 #. `holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/holog/index.html>`_: Grid the visibility data onto beam images, then perform a zero padded 2D FFT of the beam images to obtain aperture images, these aperture images are then fitted with zernike polynomials to obtain a description of the macro-scale perturbations of the aperture and then finally a phase model is subtracted from the aperture to account from minor optical misalignments, such as reference pointing errors and being slightly out of focus.
 
 #. Optionally `combine <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/combine/index.html>`_ can be run after holog (``-c``, ``--commbine`` option) to combine the different spectral windows in the aperture plane, this is usually done to increase SNR.

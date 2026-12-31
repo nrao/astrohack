@@ -75,6 +75,7 @@ def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
     monkeypatch.setattr(
         cross_hand_calibration, "_center_leakage_table", lambda name: None
     )
+    monkeypatch.setattr(pipeline, "use_median_delays", lambda *_: None)
     monkeypatch.setattr(
         pipeline,
         "prepare_cross_hand_calibration",
@@ -83,9 +84,7 @@ def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
     parameters = defaultdict(
         str,
         calibrate_cross_hands=True,
-        quacked_base_band_selection=["0"],
         full_spwmap=[0],
-        delay_spwmap=[0],
         bandpass_cal_name="bandpass",
     )
     pipeline.run_casa_calibration(parameters, None)

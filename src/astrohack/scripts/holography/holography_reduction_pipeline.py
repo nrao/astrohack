@@ -2,8 +2,6 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-import numpy as np
-
 from astrohack import (
     combine,
     extract_holog,
@@ -30,6 +28,7 @@ from astrohack.utils.pipeline_support import (
     open_astrohack_file,
     run_astrohack_function,
     run_casatask,
+    use_median_delays,
 )
 from astrohack.utils.text import (
     add_heading_to_html,
@@ -241,43 +240,31 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
         gaintable, calibrators = prepare_cross_hand_calibration(param_dict, msger)
     spwmap = [[] for _ in gaintable]
 
-    delay_success = []
-    intended_delay_out = param_dict["delay_cal_name"]
-    overwrite_delay = param_dict["overwrite"]
-    append_delay = False
-    for base_band in param_dict["quacked_base_band_selection"]:
-        delay_success.append(
-            run_casatask(
-                "gaincal",
-                {
-                    "vis": param_dict["ms_name"],
-                    "caltable": param_dict["delay_cal_name"],
-                    "refant": param_dict["refant"],
-                    "solint": "10s",
-                    "spw": base_band,
-                    "scan": param_dict["calibration_scans"],
-                    "minblperant": 3,
-                    "gaintype": "K",
-                    "append": append_delay,
-                    "calmode": "p",
-                    "combine": "spw",
-                    "gaintable": gaintable,
-                    "spwmap": spwmap,
-                },
-                msger,
-                intended_output=intended_delay_out,
-                overwrite=overwrite_delay,
-            )
-        )
-        append_delay = True
-        overwrite_delay = False
-        intended_delay_out = None
-
-    delay_ok = np.all(delay_success)
+    # A window with strong interference would spoil a delay that is solved from the whole base band
+    delay_ok = run_casatask(
+        "gaincal",
+        {
+            "vis": param_dict["ms_name"],
+            "caltable": param_dict["delay_cal_name"],
+            "refant": param_dict["refant"],
+            "solint": "10s",
+            "spw": param_dict["quacked_spw_selection"],
+            "scan": param_dict["calibration_scans"],
+            "minblperant": 3,
+            "gaintype": "K",
+            "calmode": "p",
+            "gaintable": gaintable,
+            "spwmap": spwmap,
+        },
+        msger,
+        intended_output=param_dict["delay_cal_name"],
+        overwrite=param_dict["overwrite"],
+    )
 
     if delay_ok:
+        use_median_delays(param_dict["delay_cal_name"], param_dict["base_bands"])
         gaintable.append(param_dict["delay_cal_name"])
-        spwmap.append(param_dict["delay_spwmap"])
+        spwmap.append(param_dict["full_spwmap"])
         bandpass_ok = run_casatask(
             "bandpass",
             {

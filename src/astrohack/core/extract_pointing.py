@@ -187,7 +187,7 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
 
     _evaluate_time_sampling(direction_time, ant_name)
 
-    offsets_only = not np.any(target)
+    offsets_only = not np.any(target[_in_scans(direction_time, scan_time_dict)])
     if offsets_only:
         if np.any(encoder) and not encoders_follow_offsets(
             direction_time, encoder, pointing_offset
@@ -324,6 +324,12 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
     }
 
     output_mds.add_node(pnt_xds, [ant_key])
+
+
+def _in_scans(time, scan_time_dict):
+    """Find the samples inside the scans of any DDI"""
+    spans = [span for scans in scan_time_dict.values() for span in scans.values()]
+    return np.any([(time >= start) & (time <= stop) for start, stop in spans], axis=0)
 
 
 def _compute_directions_from_offsets(pointing_offset, pnt_time, ant_pos, phase_centers):

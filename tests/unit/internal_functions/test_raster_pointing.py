@@ -44,7 +44,7 @@ def _use_tables(monkeypatch, module, tables):
     )
 
 
-def _extract_pointing(monkeypatch, time, offset, **columns):
+def _extract_pointing(monkeypatch, time, offset, scan=None, **columns):
     offset = np.asarray(offset, dtype=float)[:, None, :]
     query = _Table(
         **{
@@ -68,7 +68,7 @@ def _extract_pointing(monkeypatch, time, offset, **columns):
                 "station": "W08",
             },
             "ms_name": "raster.ms",
-            "scan_time_dict": {},
+            "scan_time_dict": {0: {1: time[[0, -1]] if scan is None else scan}},
             "this_ant": "ant_ea05",
             "phase_centers": np.array([PHASE_CENTER]),
             "integration_time": INTEGRATION,
@@ -123,6 +123,32 @@ def test_encoders_show_which_antennas_move(monkeypatch):
             rtol=0,
             atol=1e-12,
         )
+
+
+def test_source_position_only_outside_the_raster(monkeypatch):
+    """The pointing data of an on-the-fly raster can have the source position in the other scans only."""
+    time = START + INTEGRATION * np.arange(12)
+    offset = np.stack([np.full(12, 30), np.linspace(-90, 90, 12)], axis=1) * ARCMIN
+    target = np.zeros((12, 1, 2))
+    target[:3] = [1.0, 0.8]
+    expected = _extract_pointing(monkeypatch, time, offset)
+    xds = _extract_pointing(
+        monkeypatch,
+        time,
+        offset,
+        scan=time[[3, -1]],
+        DIRECTION=expected["DIRECTION"].values[:, None],
+        TARGET=target,
+        ENCODER=expected["DIRECTION"].values,
+        INTERVAL=np.full(12, INTEGRATION),
+    )
+    np.testing.assert_allclose(
+        xds["DIRECTIONAL_COSINES"][3:],
+        expected["DIRECTIONAL_COSINES"][3:],
+        rtol=0,
+        atol=1e-15,
+    )
+    assert "INTERVAL" not in xds
 
 
 def test_online_pointing_data_are_not_changed(monkeypatch):

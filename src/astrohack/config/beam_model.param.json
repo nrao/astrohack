@@ -51,6 +51,15 @@
         "antenna_models":{
             "type":["boolean"]
         },
+        "elevation_coma":{
+            "type": ["float", "int"],
+            "nullable": true
+        },
+        "elevations":{
+            "type": ["list", "tuple"],
+            "struct type": ["float", "int"],
+            "nullable": false
+        },
         "parallel":{
             "type":["boolean"]
         },

@@ -9,6 +9,7 @@ from astrohack.utils.constants import clight
 from astrohack.utils.zernike_beam import (
     n_zernike_terms,
     parallel_hand_centres,
+    zernike_aperture_terms,
     zernike_beam_terms,
 )
 
@@ -19,6 +20,7 @@ FREQUENCIES = {"ddi_0": 2.05e9, "ddi_1": 3.05e9}
 OFFSETS = {"ant_ea01": [2.0e-4, -1.0e-4], "ant_ea02": [-1.5e-4, 3.0e-4]}
 POL = ["RR", "RL", "LR", "LL"]
 ORDER = 6
+RASTER_ELEVATION = np.radians(60)
 
 
 def _true_beam():
@@ -62,6 +64,7 @@ def _write_holog(path, beam, noise, reach, half_raster=()):
                 "antenna name": ant.removeprefix("ant_"),
                 "start time": 57287.0,
                 "source": "3C147",
+                "az el info": {"center": [1.0, RASTER_ELEVATION]},
             }
             nodes[f"/{ant}/{ddi}/map_0"] = xr.Dataset(
                 {
@@ -274,4 +277,95 @@ def test_mean_of_two_holographies(tmp_path, monkeypatch):
         np.radians(np.array(offsets) / 60),
         [[2.0e-4, -1.0e-4], [-3.0e-4, 1.0e-4]],
         atol=1.0e-5,
+    )
+
+
+def test_models_with_an_elevation_axis(tmp_path):
+    beam = _true_beam()
+    holog_name = str(tmp_path / "test.holog.zarr")
+    _write_holog(holog_name, beam, noise=0, reach=0.02)
+    elevations, slope = [80, 60, 25], 2.0
+    options = {"max_radial_order": 10, "chan_group": 1, "antenna_models": False}
+    plain = beam_model(holog_name, str(tmp_path / "plain.arm.zarr"), **options)
+    turned = beam_model(
+        holog_name,
+        str(tmp_path / "turned.arm.zarr"),
+        elevation_coma=slope,
+        elevations=elevations,
+        **options,
+    )
+    plain, turned = (
+        next(iter(xdt.children.values())).dataset for xdt in (plain, turned)
+    )
+    np.testing.assert_allclose(turned.elevation, np.radians(sorted(elevations)))
+
+    # The beam at each elevation from the integral of the illumination over the disc
+    axis = (np.arange(200) + 0.5) / 100 - 1
+    x, y = (a.ravel() for a in np.meshgrid(axis, axis))
+    inside = np.hypot(x, y) < 1
+    x, y = x[inside], y[inside]
+    directions = np.array(
+        [a.ravel() for a in np.meshgrid(*[np.linspace(-2, 2, 9)] * 2)]
+    )
+    transform = np.exp(
+        1j * np.pi * (np.outer(directions[0], x) + np.outer(directions[1], y))
+    )
+    illumination = beam @ zernike_aperture_terms(beam.shape[1], x, y).T
+    coma = np.sqrt(8) * (3 * np.hypot(x, y) ** 2 - 2) * y
+    for i_freq, frequency in enumerate(turned.frequency.values):
+        for i_elev, elevation in enumerate(turned.elevation.values):
+            path = slope * 1e-3 * (np.cos(elevation) - np.cos(RASTER_ELEVATION))
+            phase = 2 * np.pi * frequency / clight * path * coma
+            fitted = turned.ZERNIKE_POLYNOMIAL_COEFFICIENTS.values[i_elev, i_freq]
+            centre = parallel_hand_centres(fitted.reshape(2, 2, -1)).mean(axis=0)
+            assert np.abs(centre).max() < 1e-4
+
+            field = illumination * np.exp(1j * phase)
+            tilt = _tilt_to_the_centre(field, x, y)
+            expected = transform @ (field * np.exp(1j * (tilt[0] * x + tilt[1] * y))).T
+            on_axis = (field * np.exp(1j * (tilt[0] * x + tilt[1] * y))).sum(axis=1)
+            expected = np.linalg.inv(on_axis.reshape(2, 2)) @ expected.reshape(-1, 2, 2)
+            found = zernike_beam_terms(fitted.shape[1], *directions) @ fitted.T
+            np.testing.assert_allclose(found, expected.reshape(-1, 4), atol=3e-3)
+    np.testing.assert_allclose(
+        turned.ZERNIKE_POLYNOMIAL_COEFFICIENTS.values[1],
+        plain.ZERNIKE_POLYNOMIAL_COEFFICIENTS.values,
+        atol=1e-4,
+    )
+
+
+def _tilt_to_the_centre(field, x, y):
+    """Phase gradient that puts the mean centre of the parallel hands on the axis"""
+    step = np.arange(-4, 5) * 0.04
+    l_at, m_at = (a.ravel() for a in np.meshgrid(step, step, indexing="ij"))
+    design = np.stack([l_at**0, l_at, m_at, l_at**2, l_at * m_at, m_at**2], axis=1)
+    tilt = np.zeros(2)
+    for _ in range(4):
+        shifted = field[[0, 3]] * np.exp(1j * (tilt[0] * x + tilt[1] * y))
+        power = (
+            np.abs(
+                np.exp(1j * np.pi * (np.outer(l_at, x) + np.outer(m_at, y))) @ shifted.T
+            )
+            ** 2
+        )
+        fit = np.linalg.lstsq(design, power, rcond=None)[0]
+        centres = [
+            np.linalg.solve([[2 * p[3], p[4]], [p[4], 2 * p[5]]], -p[1:3])
+            for p in fit.T
+        ]
+        tilt += np.pi * np.mean(centres, axis=0)
+    return tilt
+
+
+def test_aperture_terms_have_the_beam_terms_as_transform():
+    axis = (np.arange(400) + 0.5) / 200 - 1
+    x, y = (a.ravel() for a in np.meshgrid(axis, axis))
+    inside = np.hypot(x, y) < 1
+    terms = zernike_aperture_terms(21, x[inside], y[inside])
+    directions = np.array([[0.0, 0.7, -1.2], [0.0, 0.3, 0.9]])
+    transform = np.exp(1j * np.pi * (directions.T @ [x[inside], y[inside]]))
+    np.testing.assert_allclose(
+        transform @ terms * (axis[1] - axis[0]) ** 2,
+        zernike_beam_terms(21, *directions),
+        atol=5e-3,
     )

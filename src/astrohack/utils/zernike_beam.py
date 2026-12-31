@@ -5,13 +5,77 @@ J(l, m) = integral A(x, y) exp(+2 pi i (l x + m y) / lambda) over the disc. Dire
 lambda / diameter of the disc.
 """
 
+from functools import lru_cache
+
 import numpy as np
-from scipy.special import jv
+from scipy.special import eval_jacobi, jv
 
 
 def n_zernike_terms(order):
     """Number of terms up to a radial order"""
     return (order + 1) * (order + 2) // 2
+
+
+def _radial_and_azimuthal_orders(n_term):
+    """Radial and azimuthal order of each OSA/ANSI index"""
+    index = np.arange(n_term)
+    n = np.floor((np.sqrt(8.0 * index + 1) - 1) / 2).astype(int)
+    return n, 2 * index - n * (n + 2)
+
+
+def zernike_aperture_terms(n_term, x, y):
+    """
+    Normalized Zernike polynomials on the disc
+    Args:
+        n_term: Number of terms, in the order of the OSA/ANSI index
+        x: Positions along azimuth in radii of the disc
+        y: Positions along elevation in radii of the disc
+
+    Returns:
+        Polynomials [position, term]
+    """
+    rho, theta = np.hypot(x, y), np.arctan2(y, x)
+    terms = []
+    for n, m in zip(*_radial_and_azimuthal_orders(n_term), strict=True):
+        k = (n - abs(m)) // 2
+        radial = (-1) ** k * rho ** abs(m) * eval_jacobi(k, abs(m), 0, 1 - 2 * rho**2)
+        angular = np.cos(m * theta) if m >= 0 else np.sin(-m * theta)
+        terms.append(np.sqrt((n + 1) * (2 if m else 1)) * radial * angular)
+    return np.stack(terms, axis=1)
+
+
+@lru_cache
+def _aperture_grid(n_term):
+    """Points on the disc, the polynomials on them, and the matrix that fits the polynomials to values on them"""
+    axis = np.linspace(-1, 1, 61)
+    x, y = (a.ravel() for a in np.meshgrid(axis, axis))
+    inside = np.hypot(x, y) <= 1
+    x, y = x[inside], y[inside]
+    terms = zernike_aperture_terms(n_term, x, y)
+    return x, y, terms, np.linalg.pinv(terms)
+
+
+def add_aperture_phase(coefficients, i_term, phase, n_iterations=4):
+    """
+    Multiply the illumination by exp(i phase Z), with the same phase for all correlations
+    Args:
+        coefficients: Coefficients [2, 2, term], normalized to J(0) = 1
+        i_term: OSA/ANSI index of the polynomial Z
+        phase: rms phase over the disc in rad
+
+    Returns:
+        Coefficients of the product, with the mean centre of the parallel hands at l = m = 0 and J(0) = 1
+    """
+    n_term = coefficients.shape[-1]
+    x, y, terms, fit = _aperture_grid(n_term)
+    illumination = (coefficients @ terms.T) * np.exp(1j * phase * terms[:, i_term])
+    tilt = np.zeros(2)
+    for _ in range(n_iterations):
+        product = illumination * np.exp(1j * (tilt[0] * x + tilt[1] * y)) @ fit.T
+        gain = np.linalg.inv(np.pi * product[..., 0])
+        product = np.einsum("pa,aqj->pqj", gain, product)
+        tilt += np.pi * parallel_hand_centres(product).mean(axis=0)
+    return product
 
 
 def zernike_beam_terms(n_term, l_at, m_at):
@@ -25,11 +89,9 @@ def zernike_beam_terms(n_term, l_at, m_at):
     Returns:
         Transform [direction, term]
     """
-    index = np.arange(n_term)
     k = np.maximum(np.pi * np.hypot(l_at, m_at), 1e-12)
     phi = np.arctan2(m_at, l_at)
-    n = np.floor((np.sqrt(8.0 * index + 1) - 1) / 2).astype(int)
-    m = 2 * index - n * (n + 2)
+    n, m = _radial_and_azimuthal_orders(n_term)
     bessel = {order: jv(order + 1, k) / k for order in set(n.tolist())}
     terms = np.empty((k.size, n_term), dtype=complex)
     for i, (order, frequency) in enumerate(zip(n.tolist(), m.tolist(), strict=True)):

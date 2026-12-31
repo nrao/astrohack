@@ -26,6 +26,8 @@ def beam_model(
     band: str | None = None,
     label: str | None = None,
     antenna_models: bool = True,
+    elevation_coma: float | int | None = None,
+    elevations: list[float] | tuple[float, ...] = (20, 35, 50, 65, 80),
     parallel: bool = False,
     overwrite: bool = False,
     append: bool = False,
@@ -68,6 +70,14 @@ def beam_model(
     :param antenna_models: Write the model of each antenna besides the mean over the antennas, defaults to True.
     :type antenna_models: bool, optional
 
+    :param elevation_coma: Change of the coma along elevation with the cosine of the elevation, as rms path over the \
+    aperture in mm. With it the models have an elevation axis. Defaults to None, for models without this axis.
+    :type elevation_coma: float, optional
+
+    :param elevations: Elevations of the models in degrees, only used with elevation_coma. Defaults to 20, 35, 50, 65 \
+    and 80.
+    :type elevations: list, optional
+
     :param parallel: Run in parallel, defaults to False.
     :type parallel: bool, optional
 
@@ -91,6 +101,10 @@ def beam_model(
 
     The first model of a new store is the mean over the antennas. COEFFICIENT_STANDARD_ERROR holds the errors of the \
     fit and COEFFICIENT_ANTENNA_SCATTER the standard deviation over the antennas.
+
+    With elevation_coma the illumination of each antenna is moved from the elevation of its raster to each of the \
+    elevations before the mean over the holographies. At S band the VLA has a coma of 1.29 mm times the cosine of the \
+    elevation, from holographies at 24 to 69 degrees.
 
     **Example Usage**
 

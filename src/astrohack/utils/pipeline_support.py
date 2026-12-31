@@ -388,7 +388,10 @@ def create_parser_with_base_options(pipeline_type: str, stage_choices: list):
         type=str,
         default=None,
         nargs="?",
-        help="Reference antenna for calibration",
+        help=(
+            "Reference antenna for calibration, the default is to choose tracking antennas near the centre of the array "
+            "with few flags."
+        ),
     )
 
     parser.add_argument(
@@ -534,6 +537,113 @@ def basic_holography_parser(pipeline_type: str, stage_choices: list):
     return parser
 
 
+def group_spws_by_base_band(spw_names: dict) -> list:
+    """
+    Group spectral windows by the base band in their names, e.g. A0C0 in EVLA_S#A0C0#2
+    :param spw_names: Name of each spectral window, by its id
+    :return: List of the spectral window ids of each base band
+    """
+    base_bands = {}
+    for i_spw, name in spw_names.items():
+        fields = name.split("#")
+        base_bands.setdefault(fields[1] if len(fields) > 1 else "", []).append(
+            int(i_spw)
+        )
+    return list(base_bands.values())
+
+
+def rank_reference_antennas(
+    names: list, positions: np.ndarray, good_data: np.ndarray, is_moving: np.ndarray
+) -> list:
+    """
+    Rank the antennas that track the source by their share of unflagged data and their distance to the centre of the
+    array. Both parts of the score go from 0 to 1.
+    :param names: Antenna names
+    :param positions: Antenna positions [antenna, 3]
+    :param good_data: Share of unflagged data [antenna, selection], e.g. for each spectral window and correlation
+    :param is_moving: True for the antennas that scan the beam
+    :return: Names of the tracking antennas with data in all selections, the best one first
+    """
+    distance = np.linalg.norm(positions - np.median(positions, axis=0), axis=1)
+    score = np.mean(good_data, axis=1) + 1 - distance / np.max(distance)
+    usable = ~np.asarray(is_moving) & np.all(good_data > 0, axis=1)
+    return [names[i_ant] for i_ant in np.argsort(-score) if usable[i_ant]]
+
+
+def find_scanning_antennas(ms_name: str, n_ant: int, mapping_times) -> np.ndarray:
+    """
+    Find the antennas that scan the beam, which have pointing offsets in most samples. The antennas that track the
+    source can have a few, at the edges of the scans or in scans with an offset of the whole array.
+    :param ms_name: Name of the measurement set
+    :param n_ant: Number of antennas
+    :param mapping_times: First and last time of the mapping scans
+    :return: True for the antennas that scan the beam
+    """
+    import casatools
+
+    table = casatools.table()
+    table.open(f"{ms_name}/POINTING")
+    mapping = (
+        f"select ANTENNA_ID from '{ms_name}/POINTING' "
+        f"where TIME between {mapping_times[0]!r} and {mapping_times[1]!r}"
+    )
+    n_samples = []
+    for condition in ("", " and any(abs(POINTING_OFFSET) > 1e-12)"):
+        samples = table.taql(mapping + condition)
+        n_samples.append(np.bincount(samples.getcol("ANTENNA_ID"), minlength=n_ant))
+        samples.close()
+    table.close()
+    return n_samples[1] > n_samples[0] / 2
+
+
+def choose_reference_antennas(ms_name: str, scans, spws, mapping_times) -> str:
+    """
+    Choose the reference antennas for the calibration of a holography
+    :param ms_name: Name of the measurement set
+    :param scans: Calibration scans, for the flags
+    :param spws: Spectral windows of the holography
+    :param mapping_times: First and last time of the mapping scans
+    :return: Comma separated antenna names, the best one first
+    """
+    import casatasks
+    import casatools
+
+    table = casatools.table()
+    table.open(f"{ms_name}/ANTENNA")
+    names = list(table.getcol("NAME"))
+    positions = table.getcol("POSITION").T
+    table.close()
+
+    is_moving = find_scanning_antennas(ms_name, len(names), mapping_times)
+
+    selections = [(i_spw, corr) for i_spw in spws for corr in ("RR", "LL")]
+    summaries = casatasks.flagdata(
+        vis=ms_name,
+        mode="list",
+        inpfile=[
+            f"mode='summary' spw='{i_spw}' correlation='{corr}' scan='{','.join(map(str, scans))}'"
+            for i_spw, corr in selections
+        ],
+        flagbackup=False,
+    )
+    good_data = np.zeros((len(names), len(selections)))
+    for i_sel in range(len(selections)):
+        counts = summaries[f"report{i_sel}"]["antenna"]
+        for i_ant, name in enumerate(names):
+            if name in counts and counts[name]["total"] > 0:
+                good_data[i_ant, i_sel] = (
+                    1 - counts[name]["flagged"] / counts[name]["total"]
+                )
+
+    ranked = rank_reference_antennas(names, positions, good_data, is_moving)
+    if len(ranked) == 0:
+        raise RuntimeError(
+            "No antenna tracks the source and has data in all spectral windows and polarizations, please choose the "
+            "reference antenna"
+        )
+    return ",".join(ranked)
+
+
 def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
     import casatools
 
@@ -543,26 +653,20 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
     cal_scans = msmd.scansforintent("*PHASE*")
     mapping_scans = msmd.scansforintent("*MAP*ON_SOURCE")
     mapping_spw_list = msmd.spwsforintent("*MAP*")
-    all_spw_list = msmd.spwsforintent("*")
+    n_spw = msmd.nspw()
+    mapping_times = msmd.timesforscans(mapping_scans)
     mapping_fields = np.unique(msmd.fieldsforscans(mapping_scans))
     mapping_spw_nchan = [msmd.nchan(i_spw) for i_spw in mapping_spw_list]
     mapping_spw_names = [msmd.namesforspws(i_spw) for i_spw in mapping_spw_list]
     all_fields = msmd.fieldnames()
     msmd.done()
 
-    base_band0 = []
-    base_band1 = []
-    for j_spw, spw_name in enumerate(mapping_spw_names):
-        if "A0C0" in spw_name[0]:
-            base_band0.append(mapping_spw_list[j_spw])
-        elif "B0D0" in spw_name[0]:
-            base_band1.append(mapping_spw_list[j_spw])
-    base_bands = [base_band0, base_band1]
-    base_bands = [base_band for base_band in base_bands if len(base_band) > 0]
-    del base_band0, base_band1
-    base_band_strs = [
-        f"{np.min(base_band)}~{np.max(base_band)}" for base_band in base_bands
-    ]
+    base_bands = group_spws_by_base_band(
+        {
+            i_spw: name[0]
+            for i_spw, name in zip(mapping_spw_list, mapping_spw_names, strict=True)
+        }
+    )
 
     field_key = f"{pipeline_type}_field"
     if param_dict[field_key] is None:
@@ -583,45 +687,32 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
                 raise RuntimeError(f"{param_dict[field_key]} not present in the ms")
 
     fchan = param_dict["quack_nchan"]
-    if np.unique(mapping_spw_nchan).size > 1:
-        quacked_list = []
-        quacked_base_list = [[] for base_band in base_bands]
-        for j_spw, i_nchan in enumerate(mapping_spw_nchan):
-            i_spw = mapping_spw_list[j_spw]
-            quacked_spw = f"{i_spw}:{fchan}~{i_nchan - fchan}"
-            quacked_list.append(quacked_spw)
-            for ibase, base_band in enumerate(base_bands):
-                if i_spw in base_band:
-                    quacked_base_list[ibase].append(quacked_spw)
-
-        param_dict["quacked_spw_selection"] = ",".join(quacked_list)
-        quacked_base_bands = []
-        for quacked_base_band in quacked_base_list:
-            quacked_base_bands.append(",".join(quacked_base_band))
-    else:
-        lchan = mapping_spw_nchan[0] - param_dict["quack_nchan"]
-        minspw = f"{round(np.min(mapping_spw_list)):d}"
-        maxspw = f"{round(np.max(mapping_spw_list)):d}"
-        spwrange = f"{minspw}~{maxspw}"
-        param_dict["quacked_spw_selection"] = f"{spwrange}:{fchan}~{lchan}"
-        quacked_base_bands = []
-        for base_band_str in base_band_strs:
-            quacked_base_bands.append(f"{base_band_str}:{fchan}~{lchan}")
+    quacked_spws = {
+        i_spw: f"{i_spw}:{fchan}~{nchan - fchan}"
+        for i_spw, nchan in zip(mapping_spw_list, mapping_spw_nchan, strict=True)
+    }
+    param_dict["quacked_spw_selection"] = ",".join(quacked_spws.values())
 
     if pipeline_type == "holography":
-        param_dict["quacked_base_band_selection"] = quacked_base_bands
-        delay_spwmap = []
-        full_spwmap = []
-        for i_spw in all_spw_list:
-            if np.any(i_spw == np.array(base_bands)):
-                for ibase, base_band in enumerate(base_bands):
-                    if i_spw in base_band:
-                        delay_spwmap.append(np.min(base_band))
-            else:
-                delay_spwmap.append(np.min(base_bands))
-            full_spwmap.append(i_spw)
-        param_dict["delay_spwmap"] = delay_spwmap
-        param_dict["full_spwmap"] = full_spwmap
+        param_dict["quacked_base_band_selection"] = [
+            ",".join(quacked_spws[i_spw] for i_spw in base_band)
+            for base_band in base_bands
+        ]
+        first_spw = {
+            i_spw: min(base_band) for base_band in base_bands for i_spw in base_band
+        }
+        param_dict["delay_spwmap"] = [
+            first_spw.get(i_spw, min(first_spw.values())) for i_spw in range(n_spw)
+        ]
+        param_dict["full_spwmap"] = list(range(n_spw))
+
+    if param_dict["refant"] is None:
+        param_dict["refant"] = choose_reference_antennas(
+            param_dict["ms_name"],
+            cal_scans,
+            mapping_spw_list,
+            (float(np.min(mapping_times)), float(np.max(mapping_times))),
+        )
 
     # Convert to comma-separated string
     param_dict["calibration_scans"] = ",".join(map(str, cal_scans))
@@ -667,10 +758,6 @@ def common_parameter_initialization_for_holography(
         param_dict[f"{identifier}_name"] = base_name + extension
 
     if param_dict["starting_stage"] == "calibration":
-        if param_dict["refant"] is None:
-            raise RuntimeError(
-                "Reference antenna must be specified when starting from calibration"
-            )
         param_dict = fetch_ms_metadata_for_holography(param_dict, pipeline_type)
 
     param_dict["antenna"] = parse_list_or_all(param_dict, "antenna")

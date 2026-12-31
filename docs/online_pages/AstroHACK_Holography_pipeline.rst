@@ -258,7 +258,7 @@ After calibration the pipeline then proceeds to run AstroHACK's functions:
 
 #. `extract_holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/extract_holog/index.html>`_: Identify moving antennas from the pointing data, then extract visibilities from the ms for these antennas and finally match the pointing data to the visibilities.
 
-#. Optionally ``beam_model`` (``--products beam-model`` or ``--products all``) fits Zernike models of the full Jones beam to the samples on the sky and writes them to an ``.arm.zarr`` store in the antenna response model schema of XRADIO. With ``--products beam-model`` the pipeline ends here. This needs a version of XRADIO with ``xradio.antenna_response_model``.
+#. Optionally ``beam_model`` (``--products beam-model`` or ``--products all``) fits Zernike models of the full Jones beam to the samples on the sky and writes them to an ``.arm.zarr`` store in the antenna response model schema of XRADIO. ``astrohack.beam_model`` also accepts a list of ``.holog.zarr`` files and gives the mean of the holographies. With ``--products beam-model`` the pipeline ends here. This needs a version of XRADIO with ``xradio.antenna_response_model``.
 
 #. `holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/holog/index.html>`_: Grid the visibility data onto beam images, then perform a zero padded 2D FFT of the beam images to obtain aperture images, these aperture images are then fitted with zernike polynomials to obtain a description of the macro-scale perturbations of the aperture and then finally a phase model is subtracted from the aperture to account from minor optical misalignments, such as reference pointing errors and being slightly out of focus.
 

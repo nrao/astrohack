@@ -1,7 +1,8 @@
 {
     "beam_model":{
         "holog_name":{
-            "type":["str"],
+            "type":["list", "str"],
+            "struct type": ["str"],
             "required": true
         },
         "arm_name":{

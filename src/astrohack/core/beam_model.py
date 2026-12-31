@@ -35,7 +35,8 @@ ORDER_RULE = (
     "the antennas. Terms of a higher order are 0. An antenna whose samples do not support this order is left out at "
     "this frequency, and so is one whose standard error is more than {max_error_ratio:g} times the median over the "
     "antennas. A frequency is left out if the median error of its antennas is more than {max_row_error_ratio:g} times "
-    "the median over the frequencies."
+    "the median over the frequencies. These rules apply to each holography, and the model of an antenna is the mean over "
+    "the holographies."
 )
 MAX_RADIUS_RULE = (
     "Smallest product of the radius and the frequency in GHz. The radius is the smallest of -P1(l), P99(l), -P1(m) "
@@ -94,6 +95,8 @@ def process_beam_model_chunk(beam_model_params):
         "pol": next(iter(windows.values()))["pol"],
         "centre": centre,
         "radius": float(min(*-low, *high)),
+        "row width": beam_model_params["row_width"]
+        or max(window["width"] for window in windows.values()),
         "fits": {
             (key, i_row): (
                 _mean_frequency(row["freq"], row["weight"]),
@@ -142,6 +145,7 @@ def _read_window(ddi_xdt, chan_group):
         ),
         "offset": np.array([chan[i : i + chan_group].mean() for i in first])
         - chan.min(),
+        "width": float(np.ptp(chan)),
     }
 
 
@@ -198,19 +202,8 @@ def _find_centre(windows, diameter, max_order, max_condition, max_iterations=10)
     return None
 
 
-def create_beam_models(antenna_fits, beam_model_params, creator):
-    """
-    Solve the fits with a common radial order for each frequency, and average them over the antennas
-    Args:
-        antenna_fits: Results of process_beam_model_chunk
-        beam_model_params: Parameters of beam_model
-        creator: Name and version of the software
-
-    Returns:
-        Dictionary of antenna response model datasets by node name, the mean model first
-    """
-    max_condition = beam_model_params["max_condition"]
-    n_term = n_zernike_terms(beam_model_params["max_radial_order"])
+def _solve_rows(antenna_fits, max_condition, n_term):
+    """Coefficients of the antennas of one holography, with a common radial order for each frequency row"""
     rows, frequency_rows = [], {}
     for fit in antenna_fits:
         for row, (freq, equation) in fit["fits"].items():
@@ -258,8 +251,8 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
             freq = np.median([antenna_equations[ant][0] for ant in used])
         rows.append((freq, order, used, values, errors, np.median(total_error[good])))
 
-    mean_rows, antenna_rows = [], {}
     max_error = MAX_ROW_ERROR_RATIO * np.median([row[-1] for row in rows] or [0])
+    good_rows = []
     for freq, order, used, values, errors, row_error in rows:
         if row_error > max_error:
             logger.warning(
@@ -267,26 +260,99 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
                 "the frequencies"
             )
             continue
-        n_ant = len(used)
+        good_rows.append(
+            {
+                "frequency": freq,
+                "order": order,
+                "antennas": {
+                    ant: (value, error)
+                    for ant, value, error in zip(used, values, errors, strict=True)
+                },
+            }
+        )
+    return good_rows
+
+
+def _merge_rows(holography_rows, row_width):
+    """Mean of each antenna over the holographies, for the rows that are less than half a row apart"""
+    groups = []
+    for i_holog, row in sorted(
+        ((i, row) for i, rows in enumerate(holography_rows) for row in rows),
+        key=lambda item: item[1]["frequency"],
+    ):
+        if (
+            len(groups) == 0
+            or i_holog in groups[-1]
+            or row["frequency"] - next(iter(groups[-1].values()))["frequency"]
+            > row_width / 2
+        ):
+            groups.append({})
+        groups[-1][i_holog] = row
+
+    merged = []
+    for group in groups:
+        fits = {}
+        for row in group.values():
+            for ant, fit in row["antennas"].items():
+                fits.setdefault(ant, []).append(fit)
+        antennas = {}
+        for ant in sorted(fits):
+            values, errors = (np.array(part) for part in zip(*fits[ant], strict=True))
+            antennas[ant] = (
+                values.mean(axis=0),
+                np.sqrt(np.sum(errors**2, axis=0)) / len(errors),
+            )
+        merged.append(
+            {
+                "frequency": np.mean([row["frequency"] for row in group.values()]),
+                "order": max(row["order"] for row in group.values()),
+                "antennas": antennas,
+            }
+        )
+    return merged
+
+
+def create_beam_models(holography_fits, beam_model_params, creator):
+    """
+    Solve the fits of each holography, and average them over the holographies and then over the antennas
+    Args:
+        holography_fits: Results of process_beam_model_chunk, a list for each holography
+        beam_model_params: Parameters of beam_model
+        creator: Name and version of the software
+
+    Returns:
+        Dictionary of antenna response model datasets by node name, the mean model first
+    """
+    max_condition = beam_model_params["max_condition"]
+    n_term = n_zernike_terms(beam_model_params["max_radial_order"])
+    mean_rows, antenna_rows = [], {}
+    for row in _merge_rows(
+        [_solve_rows(fits, max_condition, n_term) for fits in holography_fits],
+        min(fit["row width"] for fits in holography_fits for fit in fits),
+    ):
+        values, errors = (
+            np.array(part) for part in zip(*row["antennas"].values(), strict=True)
+        )
+        n_ant = len(values)
         deviation = np.abs(values - values.mean(axis=0)) ** 2
-        common = {"frequency": freq, "order": order}
+        common = {"frequency": row["frequency"], "order": row["order"]}
         mean_rows.append(
             common
             | {
-                "antennas": used,
+                "antennas": list(row["antennas"]),
                 COEFFICIENTS: values.mean(axis=0),
                 STANDARD_ERROR: np.sqrt(np.sum(errors**2, axis=0)) / n_ant,
                 ANTENNA_SCATTER: np.sqrt(deviation.sum(axis=0) / max(n_ant - 1, 1)),
             }
         )
-        for ant, value, error in zip(used, values, errors, strict=True):
+        for ant, (value, error) in row["antennas"].items():
             antenna_rows.setdefault(ant, []).append(
                 common | {COEFFICIENTS: value, STANDARD_ERROR: error}
             )
     if len(mean_rows) == 0:
         return {}
 
-    first = antenna_fits[0]
+    first = holography_fits[0][0]
     label = beam_model_params["label"]
     if label is None:
         label = str(Time(first["start time"], format="mjd").datetime.year)
@@ -294,7 +360,7 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
     prefix = "_".join(
         part.lower() for part in (first["telescope"], band, "holography", label) if part
     )
-    arguments = (antenna_fits, band, label, max_condition, creator)
+    arguments = (holography_fits, band, label, max_condition, creator)
     antennas = sorted(antenna_rows)
     models = {
         f"{prefix}_mean": _create_dataset(
@@ -310,19 +376,24 @@ def create_beam_models(antenna_fits, beam_model_params, creator):
 
 
 def _create_dataset(
-    rows, antennas, description, antenna_fits, band, label, max_condition, creator
+    rows, antennas, description, holography_fits, band, label, max_condition, creator
 ):
     """Antenna response model dataset of the rows, one for each frequency"""
     from xradio.antenna_response_model import ZernikePolynomialCoefficientsXds
     from xradio.antenna_response_model.schema import ZPC_SCHEMA_VERSION
 
-    fits = [fit for fit in antenna_fits if fit["antenna"] in antennas]
-    first = fits[0]
+    holographies = [
+        [fit for fit in fits if fit["antenna"] in antennas] for fits in holography_fits
+    ]
+    holographies = [fits for fits in holographies if fits]
+    first = holographies[0][0]
+    sources = dict.fromkeys(fits[0]["source"] for fits in holographies)
     frequency = np.array([row["frequency"] for row in rows])
-    max_radius = min(fit["radius"] for fit in fits) * frequency[0] / 1e9
+    max_radius = (
+        min(fit["radius"] for fits in holographies for fit in fits) * frequency[0] / 1e9
+    )
     provenance = {
-        "source": f"Holography of {first['source']}, {label}",
-        "start_time_mjd": float(first["start time"]),
+        "source": f"Holography of {' and '.join(sources)}, {label}",
         "method": METHOD,
         "radial_order": [row["order"] for row in rows],
         "radial_order_rule": ORDER_RULE.format(
@@ -331,9 +402,17 @@ def _create_dataset(
             max_row_error_ratio=MAX_ROW_ERROR_RATIO,
         ),
         "max_radius_rule": MAX_RADIUS_RULE,
-        "pointing_offset_arcmin": {
-            fit["antenna"]: np.degrees(60 * fit["centre"]).tolist() for fit in fits
-        },
+        "holographies": [
+            {
+                "source": fits[0]["source"],
+                "start_time_mjd": float(fits[0]["start time"]),
+                "pointing_offset_arcmin": {
+                    fit["antenna"]: np.degrees(60 * fit["centre"]).tolist()
+                    for fit in fits
+                },
+            }
+            for fits in holographies
+        ],
     }
     if "antennas" in rows[0]:
         provenance["antennas_of_each_frequency"] = [row["antennas"] for row in rows]

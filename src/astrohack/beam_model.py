@@ -15,7 +15,7 @@ from astrohack.utils.text import get_default_file_name
 
 @toolviper.utils.parameter.validate()
 def beam_model(
-    holog_name: str,
+    holog_name: str | list[str],
     arm_name: str | None = None,
     ant: str | list[str] = "all",
     ddi: int | list[int] | str = "all",
@@ -32,10 +32,11 @@ def beam_model(
 ) -> xr.DataTree | None:
     """Fit Zernike models of the full Jones beam to holography data and write them as antenna response models
 
-    :param holog_name: Name of the input *<holog_name>.holog.zarr* file. All four correlations are needed.
-    :type holog_name: str
+    :param holog_name: Name of the input *<holog_name>.holog.zarr* file, or a list of files whose fits are averaged for \
+    each antenna. All four correlations are needed.
+    :type holog_name: str or list
 
-    :param arm_name: Name of the output store, defaults to the base name of the input with the extension *.arm.zarr*.
+    :param arm_name: Name of the output store, defaults to the base name of the first input with the extension *.arm.zarr*.
     :type arm_name: str, optional
 
     :param ant: Antennas to fit, defaults to all mapping antennas.
@@ -101,27 +102,31 @@ def beam_model(
     if append and overwrite:
         raise RuntimeError("Append and overwrite cannot be both set to True.")
 
-    arm_name = get_default_file_name(holog_name, ".arm.zarr", arm_name)
+    holog_names = [holog_name] if isinstance(holog_name, str) else holog_name
+    arm_name = get_default_file_name(holog_names[0], ".arm.zarr", arm_name)
     beam_model_params = locals()
 
     if not append:
         overwrite_file(arm_name, overwrite)
 
-    executed_graph, antenna_fits = create_and_execute_graph_from_dict(
-        looping_dict=open_holog(holog_name),
-        chunk_function=process_beam_model_chunk,
-        param_dict=beam_model_params,
-        key_order=["ant"],
-        fetch_returns=True,
-    )
-    antenna_fits = [fit for fit in antenna_fits or [] if fit is not None]
-    if not executed_graph or len(antenna_fits) == 0:
+    holography_fits = []
+    for name in holog_names:
+        _, antenna_fits = create_and_execute_graph_from_dict(
+            looping_dict=open_holog(name),
+            chunk_function=process_beam_model_chunk,
+            param_dict=beam_model_params,
+            key_order=["ant"],
+            fetch_returns=True,
+        )
+        holography_fits.append([fit for fit in antenna_fits or [] if fit is not None])
+    holography_fits = [fits for fits in holography_fits if fits]
+    if len(holography_fits) == 0:
         return None
 
     from astrohack import __version__
 
     creator = {"software_name": "astrohack", "version": __version__}
-    models = create_beam_models(antenna_fits, beam_model_params, creator)
+    models = create_beam_models(holography_fits, beam_model_params, creator)
     if len(models) == 0:
         logger.warning("No frequency has a usable beam, no store was written")
         return None

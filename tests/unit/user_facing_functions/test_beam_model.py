@@ -200,3 +200,21 @@ def test_noisy_antenna_is_left_out(tmp_path, monkeypatch):
     assert arm_xdt["evla_holography_noisy_ea03"].sizes["frequency"] == 1
     for i_freq in range(2):
         assert _beam_error(model_xds, beam, i_freq) < 2.0e-3
+
+
+def test_noisy_frequency_is_left_out(tmp_path):
+    """Interference in all antennas gives a row with large errors in the mean model as well"""
+    holog = str(tmp_path / "interference.holog.zarr")
+    _write_holog(holog, _true_beam(), noise=1.0e-3, reach=0.022)
+    rng = np.random.default_rng(3)
+    for ant in OFFSETS:
+        vis = zarr.open(f"{holog}/{ant}/ddi_0/map_0/VIS")
+        vis[:, :2] += 0.1 * rng.normal(size=(vis.shape[0], 2, 4))
+    arm_xdt = beam_model(
+        holog, max_radial_order=ORDER, chan_group=1, row_width=4e6, label="bad"
+    )
+    for name in ("mean", "ea01", "ea02"):
+        np.testing.assert_allclose(
+            arm_xdt[f"evla_holography_bad_{name}"].frequency,
+            [2.055e9, 3.051e9, 3.055e9],
+        )

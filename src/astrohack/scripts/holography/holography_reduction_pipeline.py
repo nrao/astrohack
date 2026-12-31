@@ -185,7 +185,7 @@ def parse(pipeline_type: str, stages: list):
         action="store_true",
         help=(
             "Calibrate all four correlations: flag the data, use models of the calibrators and the prior calibrations, "
-            "and solve for the leakages with 3C147 and for the phase between the hands with 3C138 or 3C286. For "
+            "and solve for the leakages with 3C84 or 3C147 and for the phase between the hands with 3C138 or 3C286. For "
             "circular feeds up to 5 GHz."
         ),
     )

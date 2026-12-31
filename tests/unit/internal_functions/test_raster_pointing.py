@@ -143,22 +143,23 @@ def test_samples_off_the_raster_are_dropped(monkeypatch):
     np.testing.assert_array_equal(used[0], ~stopped)
 
 
-def test_source_position_only_outside_the_raster(monkeypatch):
-    """The pointing data of an on-the-fly raster can have the source position in the other scans only."""
-    time = START + INTEGRATION * np.arange(12)
-    offset = np.stack([np.full(12, 30), np.linspace(-90, 90, 12)], axis=1) * ARCMIN
-    target = np.zeros((12, 1, 2))
-    target[:3] = [1.0, 0.8]
-    expected = _extract_pointing(monkeypatch, time, offset)
+def test_online_pointing_data_without_source_position_in_the_raster(monkeypatch):
+    """DIRECTION has the measured offsets in the raster, and the direction of the antenna in the other scans."""
+    time = START + 0.1 * np.arange(12)
+    commanded = np.stack([np.full(12, 30), np.linspace(-90, 90, 12)], axis=1) * ARCMIN
+    measured = commanded + [0, -0.3 * ARCMIN]
+    expected = _extract_pointing(monkeypatch, time, measured)
+    direction, target = measured.copy(), np.zeros((12, 2))
+    direction[:3] = target[:3] = [1.0, 0.8]
     xds = _extract_pointing(
         monkeypatch,
         time,
-        offset,
+        commanded,
         scan=time[[3, -1]],
-        DIRECTION=expected["DIRECTION"].values[:, None],
-        TARGET=target,
+        DIRECTION=direction[:, None],
+        TARGET=target[:, None],
         ENCODER=expected["DIRECTION"].values,
-        INTERVAL=np.full(12, INTEGRATION),
+        INTERVAL=np.zeros(12),
     )
     np.testing.assert_allclose(
         xds["DIRECTIONAL_COSINES"][3:],
@@ -166,6 +167,8 @@ def test_source_position_only_outside_the_raster(monkeypatch):
         rtol=0,
         atol=1e-15,
     )
+    np.testing.assert_array_equal(xds["DIRECTIONAL_COSINES"][:3], 0)
+    np.testing.assert_array_equal(xds["POINTING_OFFSET"], commanded)
     assert "INTERVAL" not in xds
 
 

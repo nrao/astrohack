@@ -189,15 +189,25 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
     _evaluate_time_sampling(direction_time, ant_name)
 
     mapping = _in_scans(direction_time, scan_time_dict)
-    offsets_only = not np.any(target[mapping])
+    no_source = ~np.any(target, axis=1)
+    offsets_only = np.all(no_source[mapping])
+    row_per_point = np.median(interval) > pnt_params["integration_time"]
     encoder_error = None
     if offsets_only:
-        if np.any(encoder) and not encoders_follow_offsets(
-            direction_time, encoder, pointing_offset
-        ):
-            pointing_offset = np.zeros_like(pointing_offset)
-        direction, target = _compute_directions_from_offsets(
-            pointing_offset, direction_time, ant_pos, pnt_params["phase_centers"]
+        # Online pointing data have the measured offsets in DIRECTION, a row per raster point has only the commanded ones
+        offset = direction
+        if row_per_point:
+            if np.any(encoder) and not encoders_follow_offsets(
+                direction_time, encoder, pointing_offset
+            ):
+                pointing_offset = np.zeros_like(pointing_offset)
+            offset = pointing_offset
+        computed = _compute_directions_from_offsets(
+            offset, direction_time, ant_pos, pnt_params["phase_centers"]
+        )
+        direction, target = (
+            np.where(no_source[:, None], from_offsets, from_table)
+            for from_offsets, from_table in zip(computed, (direction, target))
         )
         if np.any(encoder):
             encoder_error = np.full(direction_time.size, np.nan)
@@ -232,7 +242,7 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
         pnt_xds["ENCODER_ERROR"] = xr.DataArray(encoder_error, dims="time")
 
     # Without online pointing data there is one row per raster point: INTERVAL is the time that the antenna stays there
-    if offsets_only and np.median(interval) > pnt_params["integration_time"]:
+    if offsets_only and row_per_point:
         pnt_xds["INTERVAL"] = xr.DataArray(interval, dims="time")
 
     # Calculate directional cosines (l,m) which are used as the gridding locations.
@@ -347,8 +357,8 @@ def _in_scans(time, scan_time_dict):
 def _compute_directions_from_offsets(pointing_offset, pnt_time, ant_pos, phase_centers):
     """Compute the directions of the antenna and of the source when the pointing data have only the offsets
 
-    VLA measurement sets imported without the online pointing data have zeros in TARGET. DIRECTION is the offsets, or the
-    offsets with an error of several arcmin.
+    The pointing table of the VLA has zeros in TARGET during a raster. With online pointing data DIRECTION is the measured
+    offsets. Without them it is the commanded offsets, sometimes with an error of several arcmin.
     The azimuth offset is an angle on the sky at the elevation of the source.
 
     Args:

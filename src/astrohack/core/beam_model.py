@@ -325,11 +325,17 @@ def create_beam_models(holography_fits, beam_model_params, creator):
     """
     max_condition = beam_model_params["max_condition"]
     n_term = n_zernike_terms(beam_model_params["max_radial_order"])
+    holography_rows = [
+        _solve_rows(fits, max_condition, n_term) for fits in holography_fits
+    ]
+    row_width = min(fit["row width"] for fits in holography_fits for fit in fits)
+    first = holography_fits[0][0]
+    holography_fits = [
+        [fit for fit in fits if any(fit["antenna"] in row["antennas"] for row in rows)]
+        for fits, rows in zip(holography_fits, holography_rows, strict=True)
+    ]
     mean_rows, antenna_rows = [], {}
-    for row in _merge_rows(
-        [_solve_rows(fits, max_condition, n_term) for fits in holography_fits],
-        min(fit["row width"] for fits in holography_fits for fit in fits),
-    ):
+    for row in _merge_rows(holography_rows, row_width):
         values, errors = (
             np.array(part) for part in zip(*row["antennas"].values(), strict=True)
         )
@@ -352,7 +358,6 @@ def create_beam_models(holography_fits, beam_model_params, creator):
     if len(mean_rows) == 0:
         return {}
 
-    first = holography_fits[0][0]
     label = beam_model_params["label"]
     if label is None:
         label = str(Time(first["start time"], format="mjd").datetime.year)

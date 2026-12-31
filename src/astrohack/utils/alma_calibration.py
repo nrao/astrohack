@@ -195,7 +195,7 @@ def find_radiometer_scale(raw_name, caltable, window):
     parallel_hands = [0, -1]
     vis = np.where(
         rows.getcol("FLAG")[parallel_hands], 0, rows.getcol("DATA")[parallel_hands]
-    ).sum(axis=(0, 1))
+    ).sum(axis=1)
     rows.close()
     table.close()
 
@@ -214,8 +214,8 @@ def find_radiometer_scale(raw_name, caltable, window):
     n_dwell, n_ant = dwell.max() + 1, max(first.max(), second.max()) + 1
     if n_dwell < 3:
         return 1.0
-    mean_vis = np.zeros((n_dwell, n_ant, n_ant), dtype=complex)
-    np.add.at(mean_vis, (dwell, first, second), vis)
+    mean_vis = np.zeros((n_dwell, n_ant, n_ant, 2), dtype=complex)
+    np.add.at(mean_vis, (dwell, first, second), vis.T)
     mean_gain = np.zeros((n_dwell, n_ant), dtype=complex)
     for i_dwell in range(n_dwell):
         in_dwell = time[dwell == i_dwell]
@@ -228,8 +228,9 @@ def find_radiometer_scale(raw_name, caltable, window):
     def change(phasor):
         return np.angle(phasor[1:-1] ** 2 * np.conj(phasor[:-2] * phasor[2:]))
 
-    expected = change(mean_gain[:, :, None] * np.conj(mean_gain[:, None, :]))
     observed = change(mean_vis)
+    expected = change(mean_gain[:, :, None] * np.conj(mean_gain[:, None, :]))
+    expected = np.broadcast_to(expected[..., None], observed.shape)
     used = (observed != 0) & (expected != 0)
     observed, expected = observed[used], expected[used]
     scale = 1.0

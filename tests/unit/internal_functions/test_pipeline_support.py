@@ -7,6 +7,7 @@ import pytest
 from astrohack.utils.pipeline_support import (
     fetch_ms_metadata_for_holography,
     find_scanning_antennas,
+    median_delays,
     rank_reference_antennas,
 )
 
@@ -63,12 +64,8 @@ def test_base_bands_of_different_sizes(monkeypatch, cross_hands, scans):
         "calibrate_cross_hands": cross_hands,
     }
     param_dict = fetch_ms_metadata_for_holography(param_dict, "holography")
-    assert param_dict["quacked_base_band_selection"] == [
-        "2:4~60,3:4~60,4:4~60",
-        "5:4~60,6:4~124",
-    ]
+    assert param_dict["base_bands"] == [[2, 3, 4], [5, 6]]
     assert param_dict["quacked_spw_selection"] == "2:4~60,3:4~60,4:4~60,5:4~60,6:4~124"
-    assert param_dict["delay_spwmap"] == [2, 2, 2, 2, 2, 5, 5]
     assert param_dict["full_spwmap"] == list(range(7))
     assert param_dict["refant"] == "ea10"
     assert param_dict["calibration_scans"] == scans
@@ -160,3 +157,20 @@ def test_scanning_antennas_from_the_encoders(monkeypatch):
     )
     is_moving = find_scanning_antennas("test.ms", 2, (0.0, time[-1]))
     np.testing.assert_array_equal(is_moving, [False, True])
+
+
+def test_delays_with_interference():
+    """Strong interference in two of the five windows of a base band does not change the delays"""
+    spws, _, antennas = (
+        x.ravel() for x in np.meshgrid(np.arange(2, 9), np.arange(20), [0, 1])
+    )
+    truth = np.stack([1.0 * antennas, -2.0 * antennas]) * np.where(spws < 7, 1, 3)
+    rng = np.random.default_rng(1)
+    delays = truth + rng.normal(0, 0.1, truth.shape)
+    bad = np.isin(spws, [3, 4])
+    delays[:, bad] = rng.uniform(-240, 240, (2, bad.sum()))
+    lost = (antennas == 1) & (spws > 6)
+    flags = np.stack([np.zeros(spws.size, bool), lost])
+    result = median_delays(delays, flags, spws, antennas, [[2, 3, 4, 5, 6], [7, 8]])
+    np.testing.assert_array_equal(np.isnan(result), flags)
+    np.testing.assert_allclose(result[~flags], truth[~flags], atol=0.05)

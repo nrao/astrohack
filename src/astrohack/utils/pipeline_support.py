@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from astrohack.utils.algorithms import encoders_follow_offsets
 from astrohack.utils.text import (
@@ -553,6 +554,49 @@ def group_spws_by_base_band(spw_names: dict) -> list:
     return list(base_bands.values())
 
 
+def median_delays(
+    delays: np.ndarray,
+    flags: np.ndarray,
+    spws: np.ndarray,
+    antennas: np.ndarray,
+    base_bands: list,
+) -> np.ndarray:
+    """
+    Median of the delays of each antenna over the time and the spectral windows of a base band. The solutions of a
+    single spectral window scatter by about 0.2 ns in time, much more than the delay of an antenna changes
+    :param delays: Delays of the two polarizations, (2, solution)
+    :param flags: True for the delays without a solution, same shape
+    :param spws: Spectral window id of each solution
+    :param antennas: Antenna id of each solution
+    :param base_bands: Spectral window ids of each base band
+    :return: Delays, NaN for an antenna without a solution, same shape
+    """
+    base_band_of_spw = {
+        spw: i for i, base_band in enumerate(base_bands) for spw in base_band
+    }
+    groups = [np.array([base_band_of_spw[spw] for spw in spws]), antennas]
+    valid = pd.DataFrame(np.where(flags, np.nan, delays).T)
+    return valid.groupby(groups).transform("median").to_numpy().T
+
+
+def use_median_delays(caltable: str, base_bands: list) -> None:
+    """Replace the delays of a calibration table by the result of median_delays"""
+    import casatools
+
+    table = casatools.table()
+    table.open(caltable, nomodify=False)
+    delays = median_delays(
+        table.getcol("FPARAM")[:, 0],
+        table.getcol("FLAG")[:, 0],
+        table.getcol("SPECTRAL_WINDOW_ID"),
+        table.getcol("ANTENNA1"),
+        base_bands,
+    )[:, np.newaxis]
+    table.putcol("FPARAM", np.nan_to_num(delays))
+    table.putcol("FLAG", np.isnan(delays))
+    table.close()
+
+
 def rank_reference_antennas(
     names: list, positions: np.ndarray, good_data: np.ndarray, is_moving: np.ndarray
 ) -> list:
@@ -713,16 +757,7 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
     param_dict["quacked_spw_selection"] = ",".join(quacked_spws.values())
 
     if pipeline_type == "holography":
-        param_dict["quacked_base_band_selection"] = [
-            ",".join(quacked_spws[i_spw] for i_spw in base_band)
-            for base_band in base_bands
-        ]
-        first_spw = {
-            i_spw: min(base_band) for base_band in base_bands for i_spw in base_band
-        }
-        param_dict["delay_spwmap"] = [
-            first_spw.get(i_spw, min(first_spw.values())) for i_spw in range(n_spw)
-        ]
+        param_dict["base_bands"] = base_bands
         param_dict["full_spwmap"] = list(range(n_spw))
 
     if param_dict["refant"] is None:

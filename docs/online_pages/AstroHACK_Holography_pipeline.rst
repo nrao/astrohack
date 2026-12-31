@@ -212,8 +212,7 @@ The first step of the pipeline is to check whether the data is an ASDM or an MS 
         exports_name                  => otf-ku.exports
         report_name                   => otf-ku-report.html
         quacked_spw_selection         => 0:4~60,1:4~60,2:4~60,3:4~60,4:4~60,5:4~60,6:4~60,7:4~60
-        quacked_base_band_selection   => ['0:4~60,1:4~60,2:4~60,3:4~60', '4:4~60,5:4~60,6:4~60,7:4~60']
-        delay_spwmap                  => [0, 0, 0, 0, 4, 4, 4, 4, 0, 0]
+        base_bands                    => [[0, 1, 2, 3], [4, 5, 6, 7]]
         full_spwmap                   => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         calibration_scans             => 2,5,26,47,68,89,92,113,134,155,176,179,200,221,242,263,266,287,304
         holography_scans              => 8,12,16,20,24,29,33,37,41,45,50,54,58,62,66,71,75,79,83,87,95,99,103,107,111,116,120,124,128,132,137,141,145,149,153,158,162,166,170,174,182,186,190,194,198,203,207,211,215,219,224,228,232,236,240,245,249,253,257,261,269,273,277,281,285,290,294,298,302
@@ -230,7 +229,7 @@ The check before proceeding can be suppressed by adding the ``-y`` option to the
 
 The code will then proceed through the calibration steps:
 
-#. Delay calibration with ``gaincal(gaintype="K")``, which is done separately for each baseband.
+#. Delay calibration with ``gaincal(gaintype="K")`` for each spectral window. The pipeline then uses one delay for each antenna, polarization and baseband, the median of these solutions, so that a few spectral windows with strong interference do not spoil the delays.
 
 #. Bandpass calibration with ``bandpass``.
 

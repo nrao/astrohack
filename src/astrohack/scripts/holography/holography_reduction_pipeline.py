@@ -14,6 +14,7 @@ from astrohack import (
     panel,
 )
 from astrohack.antenna.panel_fitting import PANEL_MODEL_DICT
+from astrohack.utils.alma_calibration import calibrate_alma
 from astrohack.utils.constants import length_units
 from astrohack.utils.cross_hand_calibration import (
     prepare_cross_hand_calibration,
@@ -226,7 +227,7 @@ def parse(pipeline_type: str, stages: list):
         help=(
             "Calibrate all four correlations: flag the data, use models of the calibrators and the prior calibrations, "
             "and solve for the leakages with 3C84 or 3C147 and for the phase between the hands with 3C138 or 3C286. For "
-            "circular feeds up to 5 GHz."
+            "circular feeds up to 5 GHz. The calibration of ALMA data always has all four correlations."
         ),
     )
 
@@ -244,6 +245,10 @@ def parse(pipeline_type: str, stages: list):
 
 def param_init(pipeline_type: str, msger: MessageBoard):
     extensions = {
+        "dwells": ".dwells.ms",
+        "phase_cal": ".pcal",
+        "first_gain_cal": ".g0cal",
+        "second_gain_cal": ".g1cal",
         "delay_cal": ".dcal",
         "bandpass_cal": ".bcal",
         "gain_cal": ".gcal",
@@ -286,6 +291,10 @@ def param_init(pipeline_type: str, msger: MessageBoard):
 
 
 def run_casa_calibration(param_dict: dict, msger: MessageBoard):
+    if "ALMA" in param_dict["telescope"]:
+        calibrate_alma(param_dict, msger)
+        return
+
     gaintable = []
     if param_dict["calibrate_cross_hands"]:
         gaintable, calibrators = prepare_cross_hand_calibration(param_dict, msger)

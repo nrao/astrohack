@@ -337,14 +337,19 @@ def process_extract_holog_chunk(
         scan_list,
         pol_transpose,
     )
-    del vis_data, weight, ant1, ant2, time_vis_row, flag, flag_row, field_ids, scan_list
+    del vis_data, weight, ant1, ant2, flag, flag_row, field_ids
 
     map_ant_name_list = list(map(str, map_ant_name_tuple))
 
     map_ant_name_list = [undscr.join(("ant", i)) for i in map_ant_name_list]
 
     pnt_map_dict = _extract_pointing_chunk(
-        map_ant_name_list, time_vis, pnt_mds, pointing_interpolation_method
+        map_ant_name_list,
+        time_vis_row,
+        scan_list,
+        time_interval,
+        pnt_mds,
+        pointing_interpolation_method,
     )
     _drop_moving_time_samples(
         used_samples_dict,
@@ -540,6 +545,20 @@ def _get_map_ref_dict(
 
 @njit(cache=njit_caching, nogil=True)
 def _get_time_intervals(time_vis_row, scan_list, time_interval):
+    """Group the integrations of each scan into time samples of time_interval.
+
+    TIME is the middle of an integration. The time of a sample is the mean TIME of its integrations. No sample holds
+    integrations of two scans, and the last sample of a scan can be shorter than the others.
+
+    Args:
+        time_vis_row (numpy.ndarray): TIME of each row
+        scan_list (numpy.ndarray): scan number of each row
+        time_interval (float): length of a time sample
+
+    Returns:
+        numpy.ndarray, numpy.ndarray, list, numpy.ndarray: time of each sample, TIME of its first integration, first
+        and last TIME of each scan, scan numbers
+    """
     unq_scans = np.unique(scan_list)
     scan_time_ranges = []
     for scan in unq_scans:
@@ -547,21 +566,24 @@ def _get_time_intervals(time_vis_row, scan_list, time_interval):
         min_time, max_time = np.min(selected_times), np.max(selected_times)
         scan_time_ranges.append([min_time, max_time])
 
-    half_int = time_interval / 2
-    start = np.min(time_vis_row) + half_int
-    total_time = np.max(time_vis_row) - start
-    n_time = int(np.ceil(total_time / time_interval)) + 1
-    stop = start + n_time * time_interval
-    raw_time_samples = np.linspace(start, stop, n_time + 1)
+    times = np.unique(time_vis_row)
+    scan_of_time = np.empty(times.size, dtype=scan_list.dtype)
+    scan_of_time[np.searchsorted(times, time_vis_row)] = scan_list
+    half_integration = np.median(np.diff(times)) / 2 if times.size > 1 else 0.0
 
-    filtered_time_samples = []
-    for time_sample in raw_time_samples:
-        for time_range in scan_time_ranges:
-            if time_range[0] <= time_sample <= time_range[1]:
-                filtered_time_samples.append(time_sample)
-                break
-    time_samples = np.array(filtered_time_samples)
-    return time_samples, scan_time_ranges, unq_scans
+    time_samples = []
+    sample_starts = []
+    first = 0
+    for stop in range(1, times.size + 1):
+        if (
+            stop == times.size
+            or scan_of_time[stop] != scan_of_time[first]
+            or times[stop] - times[first] > time_interval - half_integration
+        ):
+            time_samples.append(np.mean(times[first:stop]))
+            sample_starts.append(times[first])
+            first = stop
+    return np.array(time_samples), np.array(sample_starts), scan_time_ranges, unq_scans
 
 
 @njit(cache=njit_caching, nogil=True)
@@ -600,12 +622,11 @@ def _match_visibilities_to_time_bins(
         dict: Antenna_id referenced (key) dictionary containing the visibility data selected by (time, channel,
         polarization)
     """
-    time_samples, scan_time_ranges, unq_scans = _get_time_intervals(
+    time_samples, sample_starts, scan_time_ranges, unq_scans = _get_time_intervals(
         time_vis_row, scan_list, time_interval
     )
     n_time = len(time_samples)
     n_row, n_chan, n_pol = vis_data.shape
-    half_int = time_interval / 2
 
     flagged_mapping_antennas = []
     vis_map_dict = {}
@@ -643,19 +664,12 @@ def _match_visibilities_to_time_bins(
         flag_row_selected = flag_row[ant_select]
         time_selected = time_vis_row[ant_select]
 
-        time_index = 0
+        time_indices = np.searchsorted(sample_starts, time_selected, side="right") - 1
         total_wei_sum = 0.0
         for row, row_flag in enumerate(flag_row_selected):
             if row_flag:
                 continue
-            if time_selected[row] < time_samples[time_index] - half_int:
-                continue
-            else:
-                time_index = _get_time_index(
-                    time_selected[row], time_index, time_samples, half_int
-                )
-            if time_index < 0:
-                break
+            time_index = time_indices[row]
 
             is_conjugate = ant2_selected[row] == ant_id
             for chan in range(n_chan):
@@ -836,13 +850,20 @@ def _create_holog_file(
 
 
 def _extract_pointing_chunk(
-    map_ant_ids, time_vis, pnt_ant_dict, pointing_interpolation_method
+    map_ant_ids,
+    time_vis_row,
+    scan_list,
+    time_interval,
+    pnt_ant_dict,
+    pointing_interpolation_method,
 ):
-    """Averages pointing within the time sampling of the visibilities
+    """Averages pointing over the same integrations as the visibilities of each time sample
 
     Args:
         map_ant_ids (list): list of antenna ids
-        time_vis (numpy.ndarray): sorted, unique list of visibility times
+        time_vis_row (numpy.ndarray): visibility time of each row
+        scan_list (numpy.ndarray): scan number of each row
+        time_interval (float): time smoothing interval
         pnt_ant_dict (dict): map of pointing directional cosines with a map key based on the antenna id and indexed by
                              the MAIN table visibility time.
 
@@ -851,7 +872,10 @@ def _extract_pointing_chunk(
     """
     keys = ["DIRECTION", "DIRECTIONAL_COSINES", "ENCODER", "POINTING_OFFSET", "TARGET"]
     pnt_map_dict = {}
-    coords = {"time": time_vis}
+    _, sample_starts, _, _ = _get_time_intervals(time_vis_row, scan_list, time_interval)
+    integration_times = np.unique(time_vis_row)
+    first = np.searchsorted(integration_times, sample_starts)
+    n_integrations = np.diff(first, append=integration_times.size)
     for antenna in map_ant_ids:
         pnt_xds = pnt_ant_dict[antenna]
         y_data = []
@@ -860,7 +884,7 @@ def _extract_pointing_chunk(
         pnt_time = pnt_xds.time.values
 
         resample_pnt = grid_1d_data(
-            time_vis,
+            integration_times,
             pnt_time,
             y_data,
             pointing_interpolation_method,
@@ -868,9 +892,11 @@ def _extract_pointing_chunk(
             "visibility times",
         )
 
-        new_pnt_xds = xr.Dataset()
-        new_pnt_xds.assign_coords(coords)
+        resample_pnt = (
+            np.add.reduceat(resample_pnt, first, axis=1) / n_integrations[:, None]
+        )
 
+        new_pnt_xds = xr.Dataset()
         for i_key, key in enumerate(keys):
             new_pnt_xds[key] = xr.DataArray(resample_pnt[i_key], dims=("time", "az_el"))
 
@@ -936,17 +962,6 @@ def _drop_moving_time_samples(
                 f"{ant_name}: dropping {n_dropped} time samples during which the pointing moves by more than lambda/D"
             )
         used_samples_dict[ant_id] = used_samples_dict[ant_id] & ~moving
-
-
-@njit(cache=njit_caching, nogil=True)
-def _get_time_index(data_time, i_time, time_axis, half_int):
-    if i_time == time_axis.shape[0]:
-        return -1
-    while data_time > time_axis[i_time] + half_int:
-        i_time += 1
-        if i_time == time_axis.shape[0]:
-            return -1
-    return i_time
 
 
 def _get_general_summary(ms_name, field_ids):

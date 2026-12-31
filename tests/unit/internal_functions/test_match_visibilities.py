@@ -20,7 +20,7 @@ def _match(vis, weight, flag, pol_transpose):
         np.zeros(4, dtype=bool),
         ((0,), (3,)),
         (1, 2),
-        1.0,
+        2.0,
         np.ones(4, dtype=int),
         pol_transpose,
     )

@@ -96,7 +96,7 @@ def _extract_cuts_from_visibilities(map_xds, cut_xdtree, n_cut, antenna, ddi):
     for iscan, scan_number in enumerate(scan_list):
         scan_time_range = scan_time_ranges[iscan]
         time_selection = np.logical_and(
-            time_axis >= scan_time_range[0], time_axis < scan_time_range[1]
+            time_axis >= scan_time_range[0], time_axis <= scan_time_range[1]
         )
         if np.sum(time_selection) == 0:
             logger.warning(f"Scan {scan_number} has no data for {antenna} DDI {ddi}")

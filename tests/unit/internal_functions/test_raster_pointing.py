@@ -227,6 +227,7 @@ def test_visibilities_have_the_position_of_their_raster_point(monkeypatch):
             "data_column": "DATA",
             "time_smoothing_interval": None,
             "pointing_interpolation_method": "linear",
+            "on_axis_normalization": False,
             "settling_time": settling_time,
             "boresight_calibration": False,
             "holog_name": "test.holog.zarr",

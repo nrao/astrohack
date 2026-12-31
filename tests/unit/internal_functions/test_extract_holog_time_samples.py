@@ -100,6 +100,8 @@ def _extract_three_scans(monkeypatch, time_smoothing_interval=None):
             "data_column": "DATA",
             "time_smoothing_interval": time_smoothing_interval,
             "pointing_interpolation_method": "linear",
+            "on_axis_normalization": False,
+            "settling_time": 3.0,
             "boresight_calibration": False,
             "holog_name": "test.holog.zarr",
             "pnt_mds": {"ant_ea01": pnt_xds},

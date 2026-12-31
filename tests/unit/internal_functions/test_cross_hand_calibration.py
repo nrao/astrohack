@@ -8,10 +8,13 @@ import pytest
 from astrohack.scripts.holography import holography_reduction_pipeline as pipeline
 from astrohack.utils import cross_hand_calibration
 from astrohack.utils.cross_hand_calibration import (
+    baseline_flags,
     center_leakages,
     edge_channels,
     identify_standard,
     linear_polarization,
+    median_levels,
+    outlying_baselines,
 )
 
 
@@ -95,6 +98,9 @@ def test_calibrators_of_the_cross_hands(monkeypatch, unpolarized):
     )
     monkeypatch.setitem(sys.modules, "casatasks.private", types.SimpleNamespace())
     monkeypatch.setattr(cross_hand_calibration, "run_casatask", record)
+    monkeypatch.setattr(
+        cross_hand_calibration, "flag_outlying_baselines", lambda *_: None
+    )
     parameters = defaultdict(str, calibration_scans="1,2", quack_nchan=4)
     _, calibrators = cross_hand_calibration.prepare_cross_hand_calibration(
         parameters, None
@@ -108,6 +114,33 @@ def test_edge_channels():
     assert edge_channels({2: 64, 3: 8}, 3) == ["2:0;1;2;62;63", "3:0;1;2;6;7"]
     assert edge_channels({2: 64}, 1) == ["2:0"]
     assert edge_channels({2: 64}, 0) == []
+
+
+def test_outlying_baselines():
+    """A fault of the correlator in all channels, interference in some channels, and strong data that are flagged"""
+    rng = np.random.default_rng(1)
+    antenna_1, antenna_2 = (np.tile(a, 10) for a in np.triu_indices(8, 1))
+    shape = (4, 64, antenna_1.size)
+    visibility = 0.2 + 0.05 * (rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    flags = np.zeros(shape, dtype=bool)
+    visibility[:, :, (antenna_1 == 1) & (antenna_2 == 4)] *= 15
+    visibility[3, 40:50, (antenna_1 == 2) & (antenna_2 == 3)] *= 100
+    strong_and_flagged = (antenna_1 == 5) & (antenna_2 == 6)
+    visibility[:, :, strong_and_flagged] *= 100
+    flags[:, :, strong_and_flagged] = True
+    flags[0, :, antenna_1 == 0] = True
+    levels = median_levels(visibility, flags, antenna_1, antenna_2)
+    assert outlying_baselines(levels) == {(1, 4), (2, 3)}
+
+
+def test_baseline_flags():
+    outlying = {scan: {(0, 2)} for scan in range(20)}
+    outlying[7] = {(0, 2), (1, 2), (0, 1)}
+    assert baseline_flags(outlying, 11, ["ea01", "ea02", "ea03"]) == [
+        "mode='manual' spw='11' antenna='ea01&ea03'",
+        "mode='manual' spw='11' scan='7' antenna='ea01&ea02;ea02&ea03'",
+    ]
+    assert baseline_flags({1: set()}, 11, ["ea01"]) == []
 
 
 def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):

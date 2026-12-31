@@ -14,8 +14,9 @@ LEAKAGE = 0.02
 
 
 def _simulate(name):
-    """Boresight dwells of three executions with gains, a bandpass, a phase between the hands and leakages. The data
-    column has the visibilities and the returned array [row, 2, 2] the source in the frame of the feeds"""
+    """Boresight dwells of three executions with gains, a bandpass of each execution, a phase between the hands and
+    leakages. The data column has the visibilities and the returned array [row, 2, 2] the source in the frame of the
+    feeds"""
     rng = np.random.default_rng(4)
     measures, simulator, table = (
         casatools.measures(),
@@ -73,6 +74,14 @@ def _simulate(name):
     table.putcol("RECEPTOR_ANGLE", angle + RECEPTOR_ANGLE)
     table.close()
 
+    table.open(f"{name}/OBSERVATION", nomodify=False)
+    table.addrows(2)
+    for column in table.colnames():
+        if table.iscelldefined(column, 0):
+            for row in (1, 2):
+                table.putcell(column, row, table.getcell(column, 0))
+    table.close()
+
     table.open(name, nomodify=False)
     time, first, second = (
         table.getcol(column) for column in ("TIME", "ANTENNA1", "ANTENNA2")
@@ -94,9 +103,16 @@ def _simulate(name):
     ) * feed[:, None]
 
     rows = np.arange(time.size)
-    vis = np.exp(1j * (drift[first, rows] - drift[second, rows]))[
-        :, None, None, None
-    ] * (jones[first] @ source[:, None] @ np.conj(np.swapaxes(jones[second], -1, -2)))
+    dwell_times = np.unique(time)
+    starts = dwell_times[np.diff(dwell_times, prepend=0) > 3600]
+    execution = np.searchsorted(starts, time, side="right") - 1
+    table.putcol("OBSERVATION_ID", execution)
+    path = rng.uniform(-0.6, 0.6, (3, N_ANT, 1)) * np.linspace(-1, 1, N_CHAN)
+    change = path[execution, first] - path[execution, second]
+    change += (drift[first, rows] - drift[second, rows])[:, None]
+    vis = np.exp(1j * change)[:, :, None, None] * (
+        jones[first] @ source[:, None] @ np.conj(np.swapaxes(jones[second], -1, -2))
+    )
     vis = vis.reshape(time.size, N_CHAN, 4)
     vis += 1e-4 * (rng.normal(size=vis.shape) + 1j * rng.normal(size=vis.shape))
     table.putcol("DATA", vis.transpose(2, 1, 0))

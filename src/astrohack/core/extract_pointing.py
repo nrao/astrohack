@@ -16,6 +16,7 @@ from astrohack.io.point_mds import AstrohackPointFile
 from astrohack.utils.algorithms import (
     compute_antenna_baseline_distance_matrix_dict,
     data_statistics,
+    encoder_errors,
     encoders_follow_offsets,
 )
 from astrohack.utils.constants import njit_caching
@@ -187,7 +188,9 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
 
     _evaluate_time_sampling(direction_time, ant_name)
 
-    offsets_only = not np.any(target[_in_scans(direction_time, scan_time_dict)])
+    mapping = _in_scans(direction_time, scan_time_dict)
+    offsets_only = not np.any(target[mapping])
+    encoder_error = None
     if offsets_only:
         if np.any(encoder) and not encoders_follow_offsets(
             direction_time, encoder, pointing_offset
@@ -196,7 +199,12 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
         direction, target = _compute_directions_from_offsets(
             pointing_offset, direction_time, ant_pos, pnt_params["phase_centers"]
         )
-        if not np.any(encoder):
+        if np.any(encoder):
+            encoder_error = np.full(direction_time.size, np.nan)
+            encoder_error[mapping] = encoder_errors(
+                direction_time[mapping], encoder[mapping], direction[mapping]
+            )
+        else:
             encoder = direction
 
     pnt_xds = xr.Dataset()
@@ -218,6 +226,10 @@ def extract_pointing_chunk(pnt_params: dict, output_mds: AstrohackPointFile):
     # POINTING_OFFSET: The a priori pointing corrections applied by the telescope in pointing to the DIRECTION position,
     # optionally expressed as polynomial coefficients.
     pnt_xds["POINTING_OFFSET"] = xr.DataArray(pointing_offset, dims=("time", "az_el"))
+
+    # Without online pointing data the encoders show where the antenna does not follow the raster
+    if encoder_error is not None:
+        pnt_xds["ENCODER_ERROR"] = xr.DataArray(encoder_error, dims="time")
 
     # Without online pointing data there is one row per raster point: INTERVAL is the time that the antenna stays there
     if offsets_only and np.median(interval) > pnt_params["integration_time"]:

@@ -325,6 +325,15 @@ def process_extract_holog_chunk(
         pnt_mds,
         settling_time,
     )
+    _drop_off_raster_time_samples(
+        used_samples_dict,
+        map_ant_tuple,
+        map_ant_name_list,
+        time_vis,
+        pnt_mds,
+        gen_info["telescope name"],
+        chan_freq,
+    )
 
     grid_params = {}
 
@@ -781,6 +790,46 @@ def _drop_unsettled_time_samples(
             f"{ant_name}: dropping {n_dropped} time samples during which the antenna moves or settles"
         )
         used_samples_dict[ant_id] = used_samples_dict[ant_id] & settled
+
+
+def _drop_off_raster_time_samples(
+    used_samples_dict,
+    map_ant_tuple,
+    map_ant_name_list,
+    time_vis,
+    pnt_mds,
+    telescope_name,
+    chan_freq,
+):
+    """Drop the time samples in which the encoders are more than half of lambda/D away from the raster
+
+    This is only for antennas whose directions are from the pointing offsets.
+
+    Args:
+        used_samples_dict (dict): valid time samples per mapping antenna id, updated in place
+        map_ant_tuple (tuple): mapping antenna ids
+        map_ant_name_list (list): mapping antenna names, in the order of map_ant_tuple
+        time_vis (numpy.ndarray): centers of the time samples [s]
+        pnt_mds (dict): pointing datasets per antenna name
+        telescope_name (str): telescope name
+        chan_freq (numpy.ndarray): channel frequencies
+    """
+    wavelength = clight / np.max(chan_freq)
+    for ant_id, ant_name in zip(map_ant_tuple, map_ant_name_list):
+        pnt_xds = pnt_mds[ant_name]
+        if "ENCODER_ERROR" not in pnt_xds:
+            continue
+        diameter = get_proper_telescope(telescope_name, ant_name).diameter
+        nearest = _get_nearest(time_vis, pnt_xds.time.values)
+        off_raster = (
+            pnt_xds["ENCODER_ERROR"].values[nearest] > wavelength / diameter / 2
+        )
+        n_dropped = np.sum(used_samples_dict[ant_id] & off_raster)
+        if n_dropped > 0:
+            logger.info(
+                f"{ant_name}: dropping {n_dropped} time samples in which the antenna does not follow the raster"
+            )
+        used_samples_dict[ant_id] = used_samples_dict[ant_id] & ~off_raster
 
 
 def _get_general_summary(ms_name, field_ids):

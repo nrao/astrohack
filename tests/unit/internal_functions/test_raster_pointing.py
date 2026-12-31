@@ -125,6 +125,24 @@ def test_encoders_show_which_antennas_move(monkeypatch):
         )
 
 
+def test_samples_off_the_raster_are_dropped(monkeypatch):
+    """An antenna can stop during a scan. The encoders show it, after the pointing model is removed."""
+    x, y = np.meshgrid(*[np.linspace(-59, 59, 15) * ARCMIN] * 2)
+    offset = np.stack([x.ravel(), y.ravel()], axis=1)
+    time = START + HOLD * np.arange(len(offset))
+    encoder = _extract_pointing(monkeypatch, time, offset)["DIRECTION"].values
+    encoder += np.stack([10 + 3 * np.linspace(-1, 1, len(time)) ** 2] * 2, 1) * ARCMIN
+    stopped = np.zeros(len(time), dtype=bool)
+    stopped[64:73] = True
+    encoder[stopped, 0] = encoder[60, 0]
+    xds = _extract_pointing(monkeypatch, time, offset, ENCODER=encoder)
+    used = {0: np.ones(len(time), dtype=bool)}
+    extract_holog._drop_off_raster_time_samples(
+        used, (0,), ["ant_ea05"], time, {"ant_ea05": xds}, "EVLA", np.array([3e9])
+    )
+    np.testing.assert_array_equal(used[0], ~stopped)
+
+
 def test_source_position_only_outside_the_raster(monkeypatch):
     """The pointing data of an on-the-fly raster can have the source position in the other scans only."""
     time = START + INTEGRATION * np.arange(12)

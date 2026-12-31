@@ -1,7 +1,12 @@
 import numpy as np
 import pytest
 
-from astrohack.utils.alma_calibration import calibrate_alma, is_alma_asdm
+from astrohack.utils.alma_calibration import (
+    _apply_phases,
+    calibrate_alma,
+    find_radiometer_scale,
+    is_alma_asdm,
+)
 from astrohack.utils.pipeline_support import MessageBoard
 
 casatools = pytest.importorskip("casatools")
@@ -163,6 +168,66 @@ def test_calibration_gives_the_source_in_the_frame_of_the_feeds(tmp_path, monkey
     assert not flag.any()
     difference = vis.mean(axis=1).reshape(-1, 2, 2) - source
     assert np.abs(difference).max() < 1e-3
+
+
+def test_phases_of_the_radiometers_are_applied(tmp_path, monkeypatch):
+    from casatasks import gencal
+
+    monkeypatch.chdir(tmp_path)
+    _simulate("raw.ms")
+    phases = 20.0 * np.arange(N_ANT)
+    for antenna, phase in enumerate(phases):
+        gencal(
+            vis="raw.ms",
+            caltable="path.cal",
+            caltype="ph",
+            antenna=str(antenna),
+            parameter=[phase],
+        )
+    _apply_phases("raw.ms", "out.ms", "path.cal", "0:2~5", MessageBoard())
+
+    data = {}
+    table = casatools.table()
+    for name in ("raw.ms", "out.ms"):
+        table.open(name)
+        data[name] = table.getcol("DATA")
+        first, second = table.getcol("ANTENNA1"), table.getcol("ANTENNA2")
+        table.close()
+    expected = data["raw.ms"][:, 2:6] * np.exp(
+        -1j * np.radians(phases[first] - phases[second])
+    )
+    np.testing.assert_allclose(data["out.ms"], expected, atol=1e-5)
+
+
+def test_factor_on_the_radiometer_phases(tmp_path, monkeypatch):
+    from casatasks import gaincal
+
+    monkeypatch.chdir(tmp_path)
+    _simulate("raw.ms")
+    table = casatools.table()
+    table.open("raw.ms", nomodify=False)
+    time, first, second = (
+        table.getcol(column) for column in ("TIME", "ANTENNA1", "ANTENNA2")
+    )
+    times, sample = np.unique(time, return_inverse=True)
+    dwell = np.cumsum(np.diff(times, prepend=0) > 60)[sample]
+    phase = np.radians(20) * np.random.default_rng(5).normal(size=(99, N_ANT))
+    change = phase[dwell, first] - phase[dwell, second]
+    data = np.array([1, 0, 0, 1])[:, None, None] * np.ones((N_CHAN, time.size))
+    table.putcol("DATA", data * np.exp(1j * change))
+    table.close()
+    gaincal(
+        vis="raw.ms",
+        caltable="path.cal",
+        solint="int",
+        refant="0",
+        calmode="p",
+        smodel=[1, 0, 0, 0],
+    )
+    table.open("raw.ms", nomodify=False)
+    table.putcol("DATA", data * np.exp(0.6j * change))
+    table.close()
+    assert np.isclose(find_radiometer_scale("raw.ms", "path.cal", 0), 0.6, atol=1e-3)
 
 
 def test_asdm_of_alma(tmp_path):

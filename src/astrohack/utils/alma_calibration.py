@@ -15,6 +15,7 @@ from multiprocessing import get_context
 
 import numpy as np
 
+from astrohack.utils.on_axis_normalization import number_dwells
 from astrohack.utils.pipeline_support import (
     MessageBoard,
     rank_reference_antennas,
@@ -25,6 +26,9 @@ from astrohack.utils.pipeline_support import (
 DWELL_BIN = "10s"
 
 DWELL_INTENTS = ("REFERENCE", "CALIBRATE_PHASE")
+
+# Two samples of the water vapour radiometers, to fill the flagged ones
+WVR_SMOOTHING = "3s"
 
 # Smallest range of the parallactic angle [deg] that separates the polarization of the source from the leakages
 MIN_PARALLACTIC_RANGE = 30.0
@@ -106,28 +110,11 @@ def _import_execution(asdm_name, ms_name, quack_nchan, msger):
     selection = ",".join(
         f"{spw}:{quack_nchan}~{n - quack_nchan - 1}" for spw, n in n_chan.items()
     )
-    run_casatask(
-        "wvrgcal",
-        {"vis": raw_name, "caltable": wvr_cal, "spw": windows, "wvrspw": radiometer},
-        msger,
-    )
-    library = pathlib.Path(f"{wvr_cal}.lib")
-    library.write_text(
-        f"caltable='{wvr_cal}' tinterp='linear' calwt=False spwmap={list(range(max(windows) + 1))}\n"
-    )
-    run_casatask(
-        "mstransform",
-        {
-            "vis": raw_name,
-            "outputvis": ms_name,
-            "spw": selection,
-            "antenna": "*&",
-            "datacolumn": "data",
-            "docallib": True,
-            "callib": str(library),
-        },
-        msger,
-    )
+    _solve_radiometer_phases(raw_name, wvr_cal, windows, radiometer, 1.0, msger)
+    scale = find_radiometer_scale(raw_name, wvr_cal, windows[-1])
+    msger.one_liner(f"{asdm_name}: factor on the radiometer phases {scale:.2f}")
+    _solve_radiometer_phases(raw_name, wvr_cal, windows, radiometer, scale, msger)
+    _apply_phases(raw_name, ms_name, wvr_cal, selection, msger)
     run_casatask(
         "flagdata",
         {
@@ -139,6 +126,145 @@ def _import_execution(asdm_name, ms_name, quack_nchan, msger):
         msger,
     )
     shutil.rmtree(raw_name)
+
+
+def _solve_radiometer_phases(raw_name, caltable, windows, radiometer, scale, msger):
+    """Phases of the atmosphere from the water vapour radiometers, times a factor"""
+    import casatools
+
+    table = casatools.table()
+    table.open(f"{raw_name}/STATE", nomodify=False)
+    intents = np.array(table.getcol("OBS_MODE"))
+    # wvrgcal has no solutions for the rows of a map with their own intent
+    table.putcol(
+        "OBS_MODE", np.array([i.replace("#MIXED", "#ON_SOURCE") for i in intents])
+    )
+    table.close()
+    shutil.rmtree(caltable, ignore_errors=True)
+    try:
+        run_casatask(
+            "wvrgcal",
+            {
+                "vis": raw_name,
+                "caltable": caltable,
+                "spw": windows,
+                "wvrspw": radiometer,
+                "scale": scale,
+                "smooth": WVR_SMOOTHING,
+            },
+            msger,
+        )
+    finally:
+        table.open(f"{raw_name}/STATE", nomodify=False)
+        table.putcol("OBS_MODE", intents)
+        table.close()
+
+
+def find_radiometer_scale(raw_name, caltable, window):
+    """Factor on the radiometer phases with the smallest scatter of the visibility phases between the boresight dwells
+
+    The radiometers see the water vapour only. The best factor differs from one if the dry air also changes the path
+    (Maud et al. 2017, A&A 605, A121).
+
+    Args:
+        raw_name (str): measurement set of one execution
+        caltable (str): solutions of wvrgcal
+        window (int): spectral window to use
+
+    Returns:
+        float: the factor, one if there are less than three dwells
+    """
+    import casatools
+
+    table = casatools.table()
+    table.open(f"{raw_name}/STATE")
+    dwell_states = [
+        i for i, intent in enumerate(table.getcol("OBS_MODE")) if "REFERENCE" in intent
+    ]
+    table.close()
+    table.open(f"{raw_name}/DATA_DESCRIPTION")
+    data_desc = np.flatnonzero(table.getcol("SPECTRAL_WINDOW_ID") == window)[0]
+    table.close()
+    table.open(raw_name)
+    rows = table.query(
+        f"DATA_DESC_ID == {data_desc} && ANTENNA1 != ANTENNA2 && STATE_ID IN {dwell_states}"
+    )
+    time, first, second = (
+        rows.getcol(column) for column in ("TIME", "ANTENNA1", "ANTENNA2")
+    )
+    parallel_hands = [0, -1]
+    vis = np.where(
+        rows.getcol("FLAG")[parallel_hands], 0, rows.getcol("DATA")[parallel_hands]
+    ).sum(axis=(0, 1))
+    rows.close()
+    table.close()
+
+    table.open(caltable)
+    solved = (table.getcol("SPECTRAL_WINDOW_ID") == window) & ~table.getcol("FLAG")[
+        0, 0
+    ]
+    cal_time, cal_antenna, gain = (
+        table.getcol("TIME")[solved],
+        table.getcol("ANTENNA1")[solved],
+        table.getcol("CPARAM")[0, 0, solved],
+    )
+    table.close()
+
+    dwell = number_dwells(time)
+    n_dwell, n_ant = dwell.max() + 1, max(first.max(), second.max()) + 1
+    if n_dwell < 3:
+        return 1.0
+    mean_vis = np.zeros((n_dwell, n_ant, n_ant), dtype=complex)
+    np.add.at(mean_vis, (dwell, first, second), vis)
+    mean_gain = np.zeros((n_dwell, n_ant), dtype=complex)
+    for i_dwell in range(n_dwell):
+        in_dwell = time[dwell == i_dwell]
+        margin = np.median(np.diff(np.unique(cal_time)))
+        used = (cal_time > in_dwell.min() - margin) & (
+            cal_time < in_dwell.max() + margin
+        )
+        np.add.at(mean_gain[i_dwell], cal_antenna[used], gain[used])
+
+    def change(phasor):
+        return np.angle(phasor[1:-1] ** 2 * np.conj(phasor[:-2] * phasor[2:]))
+
+    expected = change(mean_gain[:, :, None] * np.conj(mean_gain[:, None, :]))
+    observed = change(mean_vis)
+    used = (observed != 0) & (expected != 0)
+    observed, expected = observed[used], expected[used]
+    scale = 1.0
+    for _ in range(5):
+        error = np.abs(observed - scale * expected)
+        good = error < 5 * np.median(error)
+        scale = np.sum(observed[good] * expected[good]) / np.sum(expected[good] ** 2)
+    return float(max(scale, 0.0))
+
+
+def _apply_phases(raw_name, ms_name, caltable, selection, msger):
+    """Write the cross correlations of the selected windows and channels with the phases of a calibration table"""
+    import casatools
+
+    msmd = casatools.msmetadata()
+    msmd.open(raw_name)
+    spwmap = list(range(msmd.nspw()))
+    msmd.done()
+    library = pathlib.Path(f"{caltable}.lib")
+    library.write_text(
+        f"caltable='{caltable}' tinterp='linear' calwt=False spwmap={spwmap}\n"
+    )
+    run_casatask(
+        "mstransform",
+        {
+            "vis": raw_name,
+            "outputvis": ms_name,
+            "spw": selection,
+            "antenna": "*&",
+            "datacolumn": "corrected",  # mstransform does not use the library for "data"
+            "docallib": True,
+            "callib": str(library),
+        },
+        msger,
+    )
 
 
 def calibrate_alma(param_dict: dict, msger: MessageBoard):

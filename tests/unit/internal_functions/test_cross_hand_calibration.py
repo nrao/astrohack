@@ -15,6 +15,7 @@ from astrohack.utils.cross_hand_calibration import (
     linear_polarization,
     median_levels,
     outlying_baselines,
+    solved_channels,
 )
 
 
@@ -143,6 +144,20 @@ def test_baseline_flags():
     assert baseline_flags({1: set()}, 11, ["ea01"]) == []
 
 
+def test_solved_channels():
+    # 4 antennas at 2 times, antenna 3 has no solutions
+    flags, times = np.zeros((10, 8), bool), np.repeat([1.0, 2.0], 4)
+    flags[:, [3, 7]] = True
+    assert solved_channels(flags, times, 4) == "4~13"
+    flags[0, 0] = True
+    assert solved_channels(flags, times, 4) == "4~13"
+    # Too few antennas at one of the times
+    flags[9, :2] = flags[5, 4:6] = True
+    assert solved_channels(flags, times, 4) == "4~8;10~12"
+    flags[:] = True
+    assert solved_channels(flags, times, 4) == ""
+
+
 def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
     calls = []
 
@@ -165,6 +180,9 @@ def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
         monkeypatch.setattr(module, "run_casatask", record)
     monkeypatch.setattr(
         cross_hand_calibration, "_center_leakage_table", lambda name: None
+    )
+    monkeypatch.setattr(
+        cross_hand_calibration, "_select_solved_channels", lambda _, spws: spws
     )
     monkeypatch.setattr(pipeline, "use_median_delays", lambda *_: None)
     monkeypatch.setattr(

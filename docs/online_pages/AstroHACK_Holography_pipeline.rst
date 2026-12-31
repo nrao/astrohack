@@ -243,7 +243,7 @@ additional steps are:
 
 #. Before the delay calibration: flags with ``flagdata`` (also for the ``--quack-nchan`` channels at the edges, which get no calibration, and for the baselines with a level more than 3 times the median over the baselines, from a fault of the correlator or from interference; a baseline with this level in more than 10 % of the calibration scans is flagged in all scans), models of the calibrators with ``setjy``, and tables for the antenna positions, the gain curves and the ionosphere with ``gencal``.
 
-#. After the gain calibration: leakage of each channel from all scans of 3C84 and 3C147 with ``polcal(poltype="Df")``. Channels with a signal to noise ratio below 50, which have strong interference, get no solution and are flagged, as are antennas with a leakage above 50 %, which have no signal in one of the hands. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
+#. After the gain calibration: leakage of each channel from all scans of 3C84 and 3C147 with ``polcal(poltype="Df")``. Channels in which less than half of the antennas have a bandpass are left out, because ``polcal`` starts each channel from the solution of the previous one. Channels with a signal to noise ratio below 50, which have strong interference, get no solution and are flagged, as are antennas with a leakage above 50 %, which have no signal in one of the hands. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
 
 #. Phase between the hands with ``polcal(poltype="Xf")``, from the known polarization of 3C138 or 3C286.
 

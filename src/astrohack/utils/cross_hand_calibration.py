@@ -21,6 +21,9 @@ MAX_BASELINE_LEVEL = 3
 # A baseline above this limit in a larger share of the scans is flagged for the whole observation
 MAX_OUTLYING_SCANS = 0.1
 
+# Smallest share of the antennas with a bandpass, for a channel in the solution of the leakages
+MIN_BANDPASS_ANTENNAS = 0.5
+
 # Right ascension and declination [deg] of the calibrators
 _STANDARDS = {
     "3C84": (49.95067, 41.51170),
@@ -391,6 +394,51 @@ def prepare_cross_hand_calibration(param_dict: dict, msger: MessageBoard):
     return gaintable, calibrators
 
 
+def solved_channels(flags, times, first=0):
+    """Selection of the channels in which enough antennas have a bandpass at all times
+
+    Args:
+        flags (numpy.ndarray): True for the solutions without a bandpass, (channel, solution)
+        times (numpy.ndarray): time of each solution
+        first (int): number of the first channel
+
+    Returns:
+        str: selection of channels in the format of CASA, empty if there are none
+    """
+    used = ~flags.all(axis=0)
+    if not used.any():
+        return ""
+    flags, times = flags[:, used], times[used]
+    share = [(~flags[:, times == t]).mean(axis=1) for t in np.unique(times)]
+    channels = np.flatnonzero(np.min(share, axis=0) >= MIN_BANDPASS_ANTENNAS) + first
+    ranges = np.split(channels, np.flatnonzero(np.diff(channels) > 1) + 1)
+    return ";".join(f"{r[0]}~{r[-1]}" for r in ranges if r.size)
+
+
+def _select_solved_channels(bandpass_cal, spw_selection):
+    """Remove the channels without a bandpass from a selection such as 2:4~60,3:4~60
+
+    polcal starts each channel from the solution of the previous channel. If a channel has data of a few antennas only,
+    it does not converge, and all the following channels of the window keep its values.
+    """
+    import casatools
+
+    table = casatools.table()
+    table.open(bandpass_cal)
+    selection = []
+    for part in spw_selection.split(","):
+        spw, channels = part.split(":")
+        rows = table.query(f"SPECTRAL_WINDOW_ID=={spw}")
+        solved = ""
+        if rows.nrows():
+            flags, times = rows.getcol("FLAG").any(axis=0), rows.getcol("TIME")
+            solved = solved_channels(flags, times, int(channels.split("~")[0]))
+        rows.close()
+        selection.append(f"{spw}:{solved or channels}")
+    table.close()
+    return ",".join(selection)
+
+
 def solve_cross_hands(
     param_dict: dict, msger: MessageBoard, calibrators, gaintable, spwmap, interp
 ):
@@ -407,7 +455,9 @@ def solve_cross_hands(
             "vis": ms_name,
             "caltable": leakage_cal,
             "scan": ",".join(map(str, calibrators["unpolarized_scans"])),
-            "spw": param_dict["quacked_spw_selection"],
+            "spw": _select_solved_channels(
+                param_dict["bandpass_cal_name"], param_dict["quacked_spw_selection"]
+            ),
             "refant": param_dict["refant"],
             "poltype": "Df",
             "solint": "inf",

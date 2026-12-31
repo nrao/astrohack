@@ -612,3 +612,61 @@ def compute_antenna_baseline_distance_matrix_dict(ant_pos, ant_names):
         columns=pos_df.index,
     )
     return dist_mat_df.to_dict(orient="index")
+
+
+def encoders_follow_offsets(time, encoder, pointing_offset):
+    """Find if an antenna makes the raster that the pointing table has for it
+
+    The pointing table of a VLA raster without online pointing data can have the offsets of the raster for all antennas,
+    also for those that track the source. The motion of the source is removed with a polynomial in time.
+
+    Args:
+        time (numpy.ndarray): times of the pointing data [s]
+        encoder (numpy.ndarray): azimuth and elevation of the encoders (time, 2) [rad]
+        pointing_offset (numpy.ndarray): azimuth and elevation offsets on the sky (time, 2) [rad]
+
+    Returns:
+        bool: True if the encoders follow the offsets
+    """
+    used = np.any(pointing_offset != 0, axis=1)
+    if not np.any(used):
+        return False
+    time, offset = time[used], pointing_offset[used]
+    position = np.unwrap(encoder[used], axis=0)
+    position[:, 0] = (position[:, 0] - position[:, 0].mean()) * np.cos(position[:, 1])
+
+    smooth = np.vander((time - time.mean()) / max(np.ptp(time), 1), 6)
+    position, offset = (
+        values - smooth @ np.linalg.lstsq(smooth, values, rcond=None)[0]
+        for values in (position, offset)
+    )
+    return bool(np.sum(position * offset) > np.sum(offset**2) / 2)
+
+
+def encoder_errors(time, encoder, direction, order=5, n_iterations=20):
+    """Distance on the sky between the positions of the encoders and the directions of the raster
+
+    The slow changes, which are the pointing model, are removed with a polynomial in time through the samples in which
+    the antenna follows the raster.
+
+    Args:
+        time (numpy.ndarray): times of the pointing data [s]
+        encoder (numpy.ndarray): azimuth and elevation of the encoders (time, 2) [rad]
+        direction (numpy.ndarray): azimuth and elevation of the raster (time, 2) [rad]
+        order (int): order of the polynomial
+        n_iterations (int): number of fits
+
+    Returns:
+        numpy.ndarray: distance of each sample [rad]
+    """
+    error = np.angle(np.exp(1j * (encoder - direction)))
+    error[:, 0] *= np.cos(direction[:, 1])
+    smooth = np.polynomial.chebyshev.chebvander(
+        2 * (time - time.min()) / max(np.ptp(time), 1) - 1, order
+    )
+    follows = np.ones(time.size, dtype=bool)
+    for _ in range(n_iterations):
+        slow = smooth @ np.linalg.lstsq(smooth[follows], error[follows], rcond=None)[0]
+        distance = np.hypot(*(error - slow).T)
+        follows = distance <= 4 * np.median(distance)
+    return distance

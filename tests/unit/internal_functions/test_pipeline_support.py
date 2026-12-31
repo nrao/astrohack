@@ -86,27 +86,73 @@ def test_reference_antenna_ranking(order):
     assert ranked == ["near", "middle", "flagged", "far"]
 
 
+class _PointingTable:
+    """Samples of a pointing table for the conditions that find_scanning_antennas uses"""
+
+    columns: dict = {}
+
+    def __init__(self, selected=None):
+        self.selected = selected
+
+    def open(self, name):
+        pass
+
+    def close(self):
+        pass
+
+    def nrows(self):
+        return np.count_nonzero(self.selected)
+
+    def taql(self, command):
+        selected = np.ones(len(self.columns["ANTENNA_ID"]), dtype=bool)
+        for name in ("POINTING_OFFSET", "TARGET", "ENCODER"):
+            if f"({name} != 0)" in command or f"({name}) > 1e-12" in command:
+                values = self.columns[name]
+                selected &= np.any(values != 0, axis=tuple(range(values.ndim - 1)))
+        if "ANTENNA_ID == " in command:
+            selected &= self.columns["ANTENNA_ID"] == int(command.split()[-1])
+        return _PointingTable(selected)
+
+    def getcol(self, name):
+        return self.columns[name][..., self.selected]
+
+
+def _use_pointing_table(monkeypatch, antenna, **columns):
+    zero = np.zeros((2, 1, antenna.size))
+    columns = {"TARGET": zero, "ENCODER": zero[:, 0], **columns}
+    monkeypatch.setattr(_PointingTable, "columns", {"ANTENNA_ID": antenna, **columns})
+    monkeypatch.setitem(
+        sys.modules, "casatools", types.SimpleNamespace(table=_PointingTable)
+    )
+
+
 def test_scanning_antennas(monkeypatch):
     """A tracking antenna can have a few samples with an offset, and an antenna can have no samples"""
-    all_samples = np.repeat([0, 1, 2], 100)
-    with_offset = np.repeat([0, 1], [99, 2])
-
-    class Table:
-        def __init__(self, antennas=None):
-            self.antennas = antennas
-
-        def open(self, name):
-            pass
-
-        def close(self):
-            pass
-
-        def taql(self, command):
-            return Table(with_offset if "POINTING_OFFSET" in command else all_samples)
-
-        def getcol(self, name):
-            return self.antennas
-
-    monkeypatch.setitem(sys.modules, "casatools", types.SimpleNamespace(table=Table))
+    offset = np.zeros((2, 1, 300))
+    offset[0, 0, :99] = offset[0, 0, 100:102] = 1e-3
+    _use_pointing_table(monkeypatch, np.repeat([0, 1, 2], 100), POINTING_OFFSET=offset)
     is_moving = find_scanning_antennas("test.ms", 4, (10.0, 20.0))
     np.testing.assert_array_equal(is_moving, [True, False, False, False])
+
+
+def test_scanning_antennas_from_the_encoders(monkeypatch):
+    """The pointing table can have the offsets of the raster for the antennas that track the source"""
+    n_side = 27
+    time = 10.0 * np.arange(n_side**2)
+    x, y = np.meshgrid(
+        np.linspace(-0.017, 0.017, n_side), np.linspace(-0.017, 0.017, n_side)
+    )
+    offset = np.stack([x.ravel(), y.ravel()])
+    source = np.stack(
+        [2 + 1.5 * time / time[-1], 1 + 0.25 * np.sin(np.pi * time / time[-1])]
+    )
+    moving = source + offset / np.stack([np.cos(source[1]), np.ones(time.size)])
+    _use_pointing_table(
+        monkeypatch,
+        np.repeat([0, 1], time.size),
+        TIME=np.tile(time, 2),
+        POINTING_OFFSET=np.tile(offset, 2)[:, None],
+        ENCODER=np.concatenate([source + 0.005, moving - 0.005], axis=1),
+    )
+    is_moving = find_scanning_antennas("test.ms", 2, (0.0, time[-1]))
+    np.testing.assert_array_equal(is_moving, [False, True])

@@ -47,6 +47,10 @@
             "nullable": false,
             "allowed": ["linear", "gaussian"]
         },
+        "settling_time": {
+            "type": ["float", "int"],
+            "min": 0.0
+        },
         "parallel":{
             "type":["boolean"]
         },

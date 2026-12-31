@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from astrohack.utils.algorithms import encoders_follow_offsets
 from astrohack.utils.text import (
     add_preformatted_text_file_to_html,
     format_duration,
@@ -573,7 +574,8 @@ def rank_reference_antennas(
 def find_scanning_antennas(ms_name: str, n_ant: int, mapping_times) -> np.ndarray:
     """
     Find the antennas that scan the beam, which have pointing offsets in most samples. The antennas that track the
-    source can have a few, at the edges of the scans or in scans with an offset of the whole array.
+    source can have a few, at the edges of the scans or in scans with an offset of the whole array. Without online pointing
+    data the table can have the offsets for all antennas, and the encoders show which of them move.
     :param ms_name: Name of the measurement set
     :param n_ant: Number of antennas
     :param mapping_times: First and last time of the mapping scans
@@ -592,8 +594,23 @@ def find_scanning_antennas(ms_name: str, n_ant: int, mapping_times) -> np.ndarra
         samples = table.taql(mapping + condition)
         n_samples.append(np.bincount(samples.getcol("ANTENNA_ID"), minlength=n_ant))
         samples.close()
+    is_moving = n_samples[1] > n_samples[0] / 2
+
+    no_source = table.taql(mapping + " and any(TARGET != 0) limit 1").nrows() == 0
+    if no_source and table.taql(mapping + " and any(ENCODER != 0) limit 1").nrows():
+        for i_ant in np.flatnonzero(is_moving):
+            samples = table.taql(
+                mapping.replace("ANTENNA_ID", "TIME, ENCODER, POINTING_OFFSET", 1)
+                + f" and ANTENNA_ID == {i_ant}"
+            )
+            is_moving[i_ant] = encoders_follow_offsets(
+                samples.getcol("TIME"),
+                samples.getcol("ENCODER").T,
+                samples.getcol("POINTING_OFFSET")[:, 0].T,
+            )
+            samples.close()
     table.close()
-    return n_samples[1] > n_samples[0] / 2
+    return is_moving
 
 
 def choose_reference_antennas(ms_name: str, scans, spws, mapping_times) -> str:

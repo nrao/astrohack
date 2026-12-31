@@ -135,14 +135,13 @@ def _center_leakage_table(caltable):
 
     table = casatools.table()
     table.open(caltable, nomodify=False)
-    spws = table.getcol("SPECTRAL_WINDOW_ID")
-    leakage = table.getcol("CPARAM")
-    flags = table.getcol("FLAG") | (np.abs(leakage) > MAX_LEAKAGE)
-    for spw in np.unique(spws):
-        rows = spws == spw
-        leakage[..., rows] = center_leakages(leakage[..., rows], flags[..., rows])
-    table.putcol("CPARAM", leakage)
-    table.putcol("FLAG", flags)
+    for spw in np.unique(table.getcol("SPECTRAL_WINDOW_ID")):
+        rows = table.query(f"SPECTRAL_WINDOW_ID=={spw}")
+        leakage = rows.getcol("CPARAM")
+        flags = rows.getcol("FLAG") | (np.abs(leakage) > MAX_LEAKAGE)
+        rows.putcol("CPARAM", center_leakages(leakage, flags))
+        rows.putcol("FLAG", flags)
+        rows.close()
     table.close()
 
 

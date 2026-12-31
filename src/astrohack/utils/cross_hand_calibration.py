@@ -1,6 +1,8 @@
 """CASA calibration of the four correlations of holography observations with circular feeds."""
 
 import re
+import warnings
+from collections import Counter
 
 import numpy as np
 import toolviper.utils.logger as logger
@@ -10,15 +12,26 @@ from astrohack.utils.pipeline_support import MessageBoard, run_casatask
 # An error of 2 % in a channel. Leakages from data with strong interference are below this.
 MIN_LEAKAGE_SNR = 50
 
+# An antenna with a larger leakage has no signal in one of the hands
+MAX_LEAKAGE = 0.5
+
+# Limit of the level of a baseline, relative to the median over the baselines
+MAX_BASELINE_LEVEL = 3
+
+# A baseline above this limit in a larger share of the scans is flagged for the whole observation
+MAX_OUTLYING_SCANS = 0.1
+
 # Smallest share of the antennas with a bandpass, for a channel in the solution of the leakages
 MIN_BANDPASS_ANTENNAS = 0.5
 
 # Right ascension and declination [deg] of the calibrators
 _STANDARDS = {
+    "3C84": (49.95067, 41.51170),
     "3C138": (80.29119, 16.63946),
     "3C147": (85.65057, 49.85201),
     "3C286": (202.78453, 30.50916),
 }
+_UNPOLARIZED = ("3C84", "3C147")
 
 # Year: frequency [GHz], fraction [%] and angle [deg] of the linear polarization. From tables 8.2.6 to 8.2.8 of the
 # VLA observing guide, https://science.nrao.edu/facilities/vla/docs/manuals/obsguide/modes/pol
@@ -124,8 +137,10 @@ def _center_leakage_table(caltable):
     table.open(caltable, nomodify=False)
     for spw in np.unique(table.getcol("SPECTRAL_WINDOW_ID")):
         rows = table.query(f"SPECTRAL_WINDOW_ID=={spw}")
-        leakage = center_leakages(rows.getcol("CPARAM"), rows.getcol("FLAG"))
-        rows.putcol("CPARAM", leakage)
+        leakage = rows.getcol("CPARAM")
+        flags = rows.getcol("FLAG") | (np.abs(leakage) > MAX_LEAKAGE)
+        rows.putcol("CPARAM", center_leakages(leakage, flags))
+        rows.putcol("FLAG", flags)
         rows.close()
     table.close()
 
@@ -137,6 +152,112 @@ def edge_channels(n_channel, quack):
         for spw, n in n_channel.items()
     }
     return [f"{spw}:{';'.join(c)}" for spw, c in outside.items() if c]
+
+
+def median_levels(visibility, flags, antenna_1, antenna_2, n_block=4):
+    """Median amplitude of each baseline in each parallel hand and block of channels
+
+    Args:
+        visibility (numpy.ndarray): (correlation, channel, row), with RR first and LL last
+        flags (numpy.ndarray): same shape
+        antenna_1 (numpy.ndarray): (row,)
+        antenna_2 (numpy.ndarray): (row,)
+        n_block (int): number of blocks of channels
+
+    Returns:
+        dict: (antenna_1, antenna_2): levels, (hand, block), NaN without data
+    """
+    amplitude = np.where(flags[[0, -1]], np.nan, np.abs(visibility[[0, -1]]))
+    blocks = np.array_split(np.arange(amplitude.shape[1]), n_block)
+    levels = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for pair in np.unique(np.stack([antenna_1, antenna_2]), axis=1).T:
+            rows = (antenna_1 == pair[0]) & (antenna_2 == pair[1])
+            baseline = amplitude[..., rows]
+            levels[tuple(pair.tolist())] = np.array(
+                [np.nanmedian(baseline[:, block], axis=(1, 2)) for block in blocks]
+            ).T
+    return levels
+
+
+def outlying_baselines(levels):
+    """Baselines with a level far above the others, from a fault of the correlator or from interference
+
+    Args:
+        levels (dict): result of median_levels
+
+    Returns:
+        set: pairs of antennas
+    """
+    values = np.array(list(levels.values()))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        above = values > MAX_BASELINE_LEVEL * np.nanmedian(values, axis=0)
+    return {
+        pair for pair, bad in zip(levels, above.any(axis=(1, 2)), strict=True) if bad
+    }
+
+
+def baseline_flags(outlying, spw, names):
+    """Commands of flagdata for the outlying baselines of a spectral window
+
+    The scans on the raster cannot show the level of a baseline, since it changes with the beam. A baseline that is
+    often above the limit is therefore flagged in all scans.
+
+    Args:
+        outlying (dict): scan: result of outlying_baselines
+        spw (int): spectral window
+        names (list): antenna names
+
+    Returns:
+        list: commands
+    """
+    count = Counter(pair for pairs in outlying.values() for pair in pairs)
+    always = {p for p, n in count.items() if n > MAX_OUTLYING_SCANS * len(outlying)}
+    selections = {"": always}
+    selections |= {f" scan='{s}'": p - always for s, p in outlying.items()}
+    return [
+        f"mode='manual' spw='{spw}'{scan} antenna='"
+        + ";".join(f"{names[i]}&{names[j]}" for i, j in sorted(pairs))
+        + "'"
+        for scan, pairs in selections.items()
+        if pairs
+    ]
+
+
+def flag_outlying_baselines(ms_name, scans, spws, msger):
+    """Flag the baselines with a level far above the others in the scans on the source"""
+    import casatools
+
+    msmd = casatools.msmetadata()
+    msmd.open(ms_name)
+    names = msmd.antennanames()
+    data_descriptions = {spw: int(msmd.datadescids(spw=spw)[0]) for spw in spws}
+    msmd.done()
+    table = casatools.table()
+    table.open(ms_name, lockoptions={"option": "usernoread"})
+    commands = []
+    for spw, data_description in data_descriptions.items():
+        data = table.query(
+            f"DATA_DESC_ID=={data_description} && SCAN_NUMBER IN {list(scans)} && ANTENNA1!=ANTENNA2",
+            columns="SCAN_NUMBER,ANTENNA1,ANTENNA2,DATA,FLAG",
+        )
+        scan_numbers = data.getcol("SCAN_NUMBER")
+        outlying = {}
+        for scan in np.unique(scan_numbers).tolist():
+            rows = np.flatnonzero(scan_numbers == scan)
+            selection = (int(rows[0]), int(rows[-1] - rows[0] + 1))
+            columns = ("DATA", "FLAG", "ANTENNA1", "ANTENNA2")
+            levels = median_levels(*(data.getcol(c, *selection) for c in columns))
+            outlying[scan] = outlying_baselines(levels)
+        data.close()
+        commands += baseline_flags(outlying, spw, names)
+    table.close()
+    if commands:
+        run_casatask(
+            "flagdata", {"vis": ms_name, "mode": "list", "inpfile": commands}, msger
+        )
 
 
 def _fetch_calibrators(param_dict):
@@ -163,15 +284,18 @@ def _fetch_calibrators(param_dict):
         ),
         "band": re.match(r"EVLA_(\w+)#", msmd.namesforspws(spws[0])[0])[1],
         "year": 1858.88 + msmd.timesforscan(scans[0])[0] / 86400 / 365.25,
-        "unpolarized_scans": [s for s in scans if names[fields[s]] == "3C147"],
+        "unpolarized_scans": [s for s in scans if names[fields[s]] in _UNPOLARIZED],
         "angle_scans": [
             s for s in angle_scans if names.get(fields.get(s)) in _POLARIZATION
         ],
     }
     msmd.done()
     if max(calibrators["frequencies"].values()) > 5e9:
-        raise RuntimeError("3C147 is polarized above 5 GHz")
-    for key, source in (("unpolarized", "3C147"), ("angle", "3C138 or 3C286")):
+        raise RuntimeError("3C84 and 3C147 are polarized above 5 GHz")
+    for key, source in (
+        ("unpolarized", "3C84 or 3C147"),
+        ("angle", "3C138 or 3C286"),
+    ):
         if not calibrators[f"{key}_scans"]:
             raise RuntimeError(
                 f"The calibration of the cross hands needs scans of {source}"
@@ -191,27 +315,35 @@ def prepare_cross_hand_calibration(param_dict: dict, msger: MessageBoard):
     calibration_scans = param_dict["calibration_scans"]
     mapping_scans = param_dict["holography_scans"]
 
-    # The calibration is applied to the channels between the edges only, the others would keep their raw values.
+    # The calibration is applied to the channels between the edges only, the others would keep their raw values
+    commands = [
+        "mode='shadow'",
+        "mode='clip' clipzeros=True",
+        *(f"mode='manual' spw='{spw}'" for spw in calibrators["edge_channels"]),
+        f"mode='quack' quackinterval=4.0 scan='{calibration_scans}'",
+    ]
+    run_casatask(
+        "flagdata", {"vis": ms_name, "mode": "list", "inpfile": commands}, msger
+    )
+    flag_outlying_baselines(
+        ms_name,
+        [int(scan) for scan in calibration_scans.split(",")],
+        list(calibrators["frequencies"]),
+        msger,
+    )
     # flagdata is more than ten times slower if tfcrop is in the same call as other modes. The automatic flags of the
     # mapping scans use only the frequency axis, since the beam changes with time
-    for commands in (
-        [
-            "mode='shadow'",
-            "mode='clip' clipzeros=True",
-            *(f"mode='manual' spw='{spw}'" for spw in calibrators["edge_channels"]),
-            f"mode='quack' quackinterval=4.0 scan='{calibration_scans}'",
-        ],
-        [
-            f"mode='tfcrop' spw='{spws}' scan='{calibration_scans}' extendflags=False",
-            f"mode='tfcrop' spw='{spws}' scan='{mapping_scans}' flagdimension='freq' extendflags=False",
-        ],
-    ):
-        run_casatask(
-            "flagdata", {"vis": ms_name, "mode": "list", "inpfile": commands}, msger
-        )
+    commands = [
+        f"mode='tfcrop' spw='{spws}' scan='{calibration_scans}' extendflags=False",
+        f"mode='tfcrop' spw='{spws}' scan='{mapping_scans}' flagdimension='freq' extendflags=False",
+    ]
+    run_casatask(
+        "flagdata", {"vis": ms_name, "mode": "list", "inpfile": commands}, msger
+    )
 
+    # 3C84 is variable and keeps the default model of 1 Jy, only its relative gains are used
     for field, name in calibrators["field_names"].items():
-        if name is not None:
+        if name not in (None, "3C84"):
             run_casatask(
                 "setjy",
                 {

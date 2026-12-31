@@ -1,6 +1,9 @@
+import sys
+import types
 from collections import defaultdict
 
 import numpy as np
+import pytest
 
 from astrohack.scripts.holography import holography_reduction_pipeline as pipeline
 from astrohack.utils import cross_hand_calibration
@@ -44,6 +47,61 @@ def test_polarization_of_the_standards():
     q, u = linear_polarization("3C286", 2.95e9, 2014.4)
     np.testing.assert_allclose(np.hypot(q, u), 0.108)
     np.testing.assert_allclose(np.degrees(np.arctan2(u, q)) / 2, 33)
+
+
+@pytest.mark.parametrize("unpolarized", ["3C84", "3C147"])
+def test_calibrators_of_the_cross_hands(monkeypatch, unpolarized):
+    """3C84 and 3C147 give the leakages, and only the sources with a stable flux density get its model."""
+    names = ["3C286", unpolarized]
+
+    class Metadata:
+        def __getattr__(self, name):
+            return lambda *_: None
+
+        def fieldsforscan(self, scan):
+            return [scan - 1]
+
+        def phasecenter(self, field):
+            direction = np.radians(cross_hand_calibration._STANDARDS[names[field]])
+            return {f"m{i}": {"value": value} for i, value in enumerate(direction)}
+
+        def spwsforintent(self, intent):
+            return [2]
+
+        def scansforintent(self, intent):
+            return [1]
+
+        def chanfreqs(self, spw):
+            return np.array([3e9])
+
+        def nchan(self, spw):
+            return 64
+
+        def namesforspws(self, spw):
+            return ["EVLA_S#A0C0#2"]
+
+        def timesforscan(self, scan):
+            return np.array([5.26e9])
+
+    models = []
+
+    def record(task, parameters, *args, **kwargs):
+        if task == "setjy":
+            models.append(parameters["model"])
+        return True
+
+    monkeypatch.setitem(
+        sys.modules, "casatools", types.SimpleNamespace(msmetadata=Metadata)
+    )
+    monkeypatch.setitem(sys.modules, "casatasks.private", types.SimpleNamespace())
+    monkeypatch.setattr(cross_hand_calibration, "run_casatask", record)
+    parameters = defaultdict(str, calibration_scans="1,2", quack_nchan=4)
+    _, calibrators = cross_hand_calibration.prepare_cross_hand_calibration(
+        parameters, None
+    )
+    assert calibrators["unpolarized_scans"] == [2]
+    assert calibrators["angle_scans"] == [1]
+    assert models == ["3C286_S.im"] + ["3C147_S.im"] * (unpolarized == "3C147")
 
 
 def test_edge_channels():

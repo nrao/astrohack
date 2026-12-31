@@ -138,7 +138,7 @@ The pipeline has been written with a simple command line interface that expects 
       --label LABEL         Label for the names of the beam models, the default is the year of the observation.
       --calibrate-cross-hands
                             Calibrate all four correlations: flag the data, use models of the calibrators and the prior
-                            calibrations, and solve for the leakages with 3C147 and for the phase between the hands with
+                            calibrations, and solve for the leakages with 3C84 or 3C147 and for the phase between the hands with
                             3C138 or 3C286. For circular feeds up to 5 GHz.
       --on-axis-normalization
                             Normalize the four correlations of each baseline with its on-axis visibilities, for beams in
@@ -239,12 +239,12 @@ The code will then proceed through the calibration steps:
 #. Application of all the previously computed calibration tables with ``applycal``.
 
 With ``--calibrate-cross-hands`` the pipeline also calibrates RL and LR, for beams in full polarization. This needs scans
-of 3C147, which is not polarized below 5 GHz, and a scan of 3C138 or 3C286 with the intent ``CALIBRATE_POL_ANGLE``. The
+of 3C84 or 3C147, which have a low polarization below 5 GHz, and a scan of 3C138 or 3C286 with the intent ``CALIBRATE_POL_ANGLE``. The
 additional steps are:
 
 #. Before the delay calibration: flags with ``flagdata`` (also for the ``--quack-nchan`` channels at the edges, which get no calibration), models of the calibrators with ``setjy``, and tables for the antenna positions, the gain curves and the ionosphere with ``gencal``.
 
-#. After the gain calibration: leakage of each channel from all scans of 3C147 with ``polcal(poltype="Df")``. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
+#. After the gain calibration: leakage of each channel from all scans of 3C84 and 3C147 with ``polcal(poltype="Df")``. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
 
 #. Phase between the hands with ``polcal(poltype="Xf")``, from the known polarization of 3C138 or 3C286.
 

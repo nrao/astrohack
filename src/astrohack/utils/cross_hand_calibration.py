@@ -9,10 +9,12 @@ from astrohack.utils.pipeline_support import MessageBoard, run_casatask
 
 # Right ascension and declination [deg] of the calibrators
 _STANDARDS = {
+    "3C84": (49.95067, 41.51170),
     "3C138": (80.29119, 16.63946),
     "3C147": (85.65057, 49.85201),
     "3C286": (202.78453, 30.50916),
 }
+_UNPOLARIZED = ("3C84", "3C147")
 
 # Year: frequency [GHz], fraction [%] and angle [deg] of the linear polarization. From tables 8.2.6 to 8.2.8 of the
 # VLA observing guide, https://science.nrao.edu/facilities/vla/docs/manuals/obsguide/modes/pol
@@ -159,15 +161,18 @@ def _fetch_calibrators(param_dict):
         ),
         "band": re.match(r"EVLA_(\w+)#", msmd.namesforspws(spws[0])[0])[1],
         "year": 1858.88 + msmd.timesforscan(scans[0])[0] / 86400 / 365.25,
-        "unpolarized_scans": [s for s in scans if names[fields[s]] == "3C147"],
+        "unpolarized_scans": [s for s in scans if names[fields[s]] in _UNPOLARIZED],
         "angle_scans": [
             s for s in angle_scans if names.get(fields.get(s)) in _POLARIZATION
         ],
     }
     msmd.done()
     if max(calibrators["frequencies"].values()) > 5e9:
-        raise RuntimeError("3C147 is polarized above 5 GHz")
-    for key, source in (("unpolarized", "3C147"), ("angle", "3C138 or 3C286")):
+        raise RuntimeError("3C84 and 3C147 are polarized above 5 GHz")
+    for key, source in (
+        ("unpolarized", "3C84 or 3C147"),
+        ("angle", "3C138 or 3C286"),
+    ):
         if not calibrators[f"{key}_scans"]:
             raise RuntimeError(
                 f"The calibration of the cross hands needs scans of {source}"
@@ -206,8 +211,9 @@ def prepare_cross_hand_calibration(param_dict: dict, msger: MessageBoard):
             "flagdata", {"vis": ms_name, "mode": "list", "inpfile": commands}, msger
         )
 
+    # 3C84 is variable and keeps the default model of 1 Jy, only its relative gains are used
     for field, name in calibrators["field_names"].items():
-        if name is not None:
+        if name not in (None, "3C84"):
             run_casatask(
                 "setjy",
                 {

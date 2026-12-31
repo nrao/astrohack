@@ -651,6 +651,8 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
     msmd = casatools.msmetadata()
     msmd.open(param_dict["ms_name"])
     cal_scans = msmd.scansforintent("*PHASE*")
+    if param_dict.get("calibrate_cross_hands"):
+        cal_scans = sorted({*cal_scans, *msmd.scansforintent("*POL_*")})
     mapping_scans = msmd.scansforintent("*MAP*ON_SOURCE")
     mapping_spw_list = msmd.spwsforintent("*MAP*")
     n_spw = msmd.nspw()

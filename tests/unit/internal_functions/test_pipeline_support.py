@@ -24,6 +24,8 @@ class _Metadata:
         pass
 
     def scansforintent(self, intent):
+        if "POL" in intent:
+            return np.array([1, 4])
         return np.array([1, 5] if "PHASE" in intent else [2, 3])
 
     def spwsforintent(self, intent):
@@ -48,7 +50,8 @@ class _Metadata:
         return ["3C286", "3C147"]
 
 
-def test_base_bands_of_different_sizes(monkeypatch):
+@pytest.mark.parametrize("cross_hands, scans", [(False, "1,5"), (True, "1,4,5")])
+def test_base_bands_of_different_sizes(monkeypatch, cross_hands, scans):
     """The base bands of the 3 bit samplers can have different numbers of spectral windows"""
     casatools = types.SimpleNamespace(msmetadata=_Metadata)
     monkeypatch.setitem(sys.modules, "casatools", casatools)
@@ -57,6 +60,7 @@ def test_base_bands_of_different_sizes(monkeypatch):
         "holography_field": None,
         "quack_nchan": 4,
         "refant": "ea10",
+        "calibrate_cross_hands": cross_hands,
     }
     param_dict = fetch_ms_metadata_for_holography(param_dict, "holography")
     assert param_dict["quacked_base_band_selection"] == [
@@ -67,7 +71,7 @@ def test_base_bands_of_different_sizes(monkeypatch):
     assert param_dict["delay_spwmap"] == [2, 2, 2, 2, 2, 5, 5]
     assert param_dict["full_spwmap"] == list(range(7))
     assert param_dict["refant"] == "ea10"
-    assert param_dict["calibration_scans"] == "1,5"
+    assert param_dict["calibration_scans"] == scans
 
 
 @pytest.mark.parametrize("order", [[0, 1, 2, 3, 4, 5], [5, 3, 1, 0, 2, 4]])

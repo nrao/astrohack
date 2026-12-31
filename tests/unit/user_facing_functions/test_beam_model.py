@@ -111,9 +111,8 @@ def test_beam_model_returns_the_input_beam(tmp_path):
         )
         for i_freq in range(2):
             assert _beam_error(model_xds, beam, i_freq) < 2.0e-3
-    centres = arm_xdt["evla_s_holography_2015_mean"].attrs["provenance"][
-        "pointing_offset_arcmin"
-    ]
+    provenance = arm_xdt["evla_s_holography_2015_mean"].attrs["provenance"]
+    centres = provenance["holographies"][0]["pointing_offset_arcmin"]
     for ant, offset in OFFSETS.items():
         found = np.radians(np.array(centres[ant.removeprefix("ant_")]) / 60)
         np.testing.assert_allclose(found, offset, atol=1.0e-5)
@@ -218,3 +217,38 @@ def test_noisy_frequency_is_left_out(tmp_path):
             arm_xdt[f"evla_holography_bad_{name}"].frequency,
             [2.055e9, 3.051e9, 3.055e9],
         )
+
+
+def test_mean_of_two_holographies(tmp_path, monkeypatch):
+    """The second holography has other pointing offsets, a frequency and an antenna of its own, and one without data"""
+    beam, change = _true_beam(), np.zeros((4, n_zernike_terms(ORDER)))
+    change[[0, 3], 12] = 4.0e-3
+    names = [str(tmp_path / f"{name}.holog.zarr") for name in ("first", "second")]
+    _write_holog(names[0], beam - change, noise=1.0e-3, reach=0.022)
+    monkeypatch.setitem(FREQUENCIES, "ddi_1", 3.35e9)
+    monkeypatch.setitem(OFFSETS, "ant_ea01", [-3.0e-4, 1.0e-4])
+    monkeypatch.setitem(OFFSETS, "ant_ea03", [1.0e-4, 1.0e-4])
+    monkeypatch.delitem(OFFSETS, "ant_ea02")
+    _write_holog(names[1], beam + change, noise=1.0e-3, reach=0.022)
+
+    arm_xdt = beam_model(names, max_radial_order=ORDER, label="two")
+
+    assert (tmp_path / "first.arm.zarr").is_dir()
+    model_xds = arm_xdt["evla_holography_two_ea01"].dataset
+    np.testing.assert_allclose(model_xds.frequency, [2.053e9, 3.053e9, 3.353e9])
+    for i_freq, expected in enumerate((beam, beam - change, beam + change)):
+        assert _beam_error(model_xds, expected, i_freq) < 2.0e-3
+    mean_xds = arm_xdt["evla_holography_two_mean"].dataset
+    provenance = mean_xds.attrs["provenance"]
+    assert provenance["antennas_of_each_frequency"] == [
+        ["ea01", "ea02", "ea03"],
+        ["ea01", "ea02"],
+        ["ea01", "ea03"],
+    ]
+    assert _beam_error(mean_xds, beam, 0) < 2.0e-3
+    offsets = [h["pointing_offset_arcmin"]["ea01"] for h in provenance["holographies"]]
+    np.testing.assert_allclose(
+        np.radians(np.array(offsets) / 60),
+        [[2.0e-4, -1.0e-4], [-3.0e-4, 1.0e-4]],
+        atol=1.0e-5,
+    )

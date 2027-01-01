@@ -3,6 +3,7 @@ import pytest
 
 from astrohack.utils.alma_calibration import (
     _apply_phases,
+    _mean_stokes,
     average_gain_amplitudes,
     calibrate_alma,
     find_channel_response,
@@ -11,6 +12,7 @@ from astrohack.utils.alma_calibration import (
     find_radiometer_scale,
     is_alma_asdm,
     mark_crossings,
+    repair_receptor_angles,
 )
 from astrohack.utils.pipeline_support import MessageBoard
 
@@ -232,10 +234,21 @@ def test_factor_on_the_radiometer_phases(tmp_path, monkeypatch):
         calmode="p",
         smodel=[1, 0, 0, 0],
     )
-    table.open("raw.ms", nomodify=False)
-    table.putcol("DATA", data * np.exp(0.6j * change))
+    table.open("path.cal", nomodify=False)  # dwells without radiometer data
+    solved = np.searchsorted(times, table.getcol("TIME") - 0.5)
+    numbers = np.cumsum(np.diff(times, prepend=0) > 60)[solved]
+    table.removerows(np.flatnonzero(numbers % 5 == 2).tolist())
     table.close()
-    assert np.isclose(find_radiometer_scale("raw.ms", "path.cal", 0), 0.6, atol=1e-3)
+    noise = np.random.default_rng(6).normal(0, 0.35, (99, N_ANT, N_ANT))
+    noise = noise[dwell, first, second]
+    scales = []
+    for sign in (0, 1, -1):
+        table.open("raw.ms", nomodify=False)
+        table.putcol("DATA", data * np.exp(1j * (0.6 * change + sign * noise)))
+        table.close()
+        scales.append(find_radiometer_scale("raw.ms", "path.cal", 0))
+    assert np.isclose(scales[0], 0.6, atol=1e-3)
+    assert np.isclose(np.mean(scales[1:]), 0.6, atol=0.05)
 
 
 def test_crossings_of_a_star_map_are_the_dwells(tmp_path, monkeypatch):
@@ -248,11 +261,11 @@ def test_crossings_of_a_star_map_are_the_dwells(tmp_path, monkeypatch):
     times = np.unique(time)
     starts = times[np.diff(times, prepend=0) > 60]
     cut = np.searchsorted(starts, times, side="right") - 1
-    # Antennas 0 and 1 scan through the source, 2 is parked, and the others observe the source
+    # Antennas 0, 1 and 3 scan through the source, 2 is parked, and the others observe the source. Antenna 3 is broken
     speed, parked, limit = 1e-5, 1e-3, 1.2e-5
     along = speed * (times - starts[cut] - 9)
     offset = np.zeros((N_ANT, 2, times.size))
-    offset[:2] = along * np.array([np.cos(cut), np.sin(cut)])
+    offset[[0, 1, 3]] = along * np.array([np.cos(cut), np.sin(cut)])
     offset[2] = parked
     table.open("raw.ms/POINTING", nomodify=False)
     table.removerows(list(range(table.nrows())))
@@ -260,11 +273,20 @@ def test_crossings_of_a_star_map_are_the_dwells(tmp_path, monkeypatch):
     table.putcol("ANTENNA_ID", np.repeat(np.arange(N_ANT), times.size))
     table.putcol("TIME", np.tile(times, N_ANT))
     values = offset.transpose(1, 0, 2).reshape(2, 1, -1)
+    source = np.array([-1.0, 0.1])[:, None, None]
+    azimuth = values[:1] / np.cos(source[1] + values[1:])
+    table.putcol("TARGET", source * np.ones_like(values))
+    direction = source + np.concatenate([azimuth, values[1:]])
+    direction[1, :, 3 * times.size : 4 * times.size] = 1.0
+    table.putcol("DIRECTION", direction)
     if "POINTING_OFFSET" not in table.colnames():
         table.addcols(
             {"POINTING_OFFSET": table.getcoldesc("DIRECTION") | {"comment": ""}}
         )
-    table.putcol("POINTING_OFFSET", values)
+    # The command is missing in the first second of a cut, when the antennas already scan
+    scans = np.isin(np.arange(N_ANT), [0, 1, 3])
+    missing = np.outer(scans, (cut == 1) & (times < starts[1] + 1)).ravel()
+    table.putcol("POINTING_OFFSET", np.where(missing, 0, values))
     table.close()
 
     mark_crossings("raw.ms", limit)
@@ -300,12 +322,17 @@ def test_loss_in_the_mean_over_the_channels():
     vis[:, :, :, *np.tril_indices(N_ANT)] = 0
     for hand in range(2):
         vis[hand, hand][:, *np.diag_indices(N_ANT)] = power[hand]
+    noise = 1e-3 * np.exp(2j * np.pi * rng.uniform(size=vis.shape))
+    off_source = np.zeros((N_ANT, N_ANT), dtype=bool)
+    off_source[0] = off_source[:, 0] = True
+    off_source &= np.triu(np.ones_like(off_source), 1)
+    vis = np.where(off_source, noise, vis)  # antenna 0 does not see the source
     vis[..., 5] = vis[..., 5, :] = 0  # an antenna without data
 
     response = find_channel_response(vis)
     kept = np.einsum("pci,qcj->pqij", response, response.conj())
-    assert np.isnan(kept[..., 5]).all()
-    used = np.delete(np.arange(N_ANT), 5)
+    assert np.isnan(kept[..., [0, 5]]).all()
+    used = np.delete(np.arange(N_ANT), [0, 5])
     kept, mean, signal = (x[:, :, used][..., used] for x in (kept, mean, signal))
     assert np.median(np.abs(kept[0, 1])) < 0.8
     # The result has the phase of each antenna and hand only
@@ -317,6 +344,22 @@ def test_loss_in_the_mean_over_the_channels():
     )
     np.testing.assert_allclose(np.abs(ratio), 1, atol=2e-3)
     np.testing.assert_allclose(closure, 1, atol=5e-3)
+
+
+def test_receptor_angles_are_repaired(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _simulate("raw.ms")
+    table = casatools.table()
+    table.open("raw.ms/FEED", nomodify=False)
+    good = np.tile(RECEPTOR_ANGLE + np.array([[0], [np.pi / 2]]), N_ANT)
+    bad = np.where(np.isin(np.arange(N_ANT), [2, 6]), [[0], [90]], good)
+    table.putcol("RECEPTOR_ANGLE", bad)
+    table.close()
+    assert len(repair_receptor_angles("raw.ms")) == 2
+    assert repair_receptor_angles("raw.ms") == []
+    table.open("raw.ms/FEED")
+    np.testing.assert_allclose(table.getcol("RECEPTOR_ANGLE"), good)
+    table.close()
 
 
 def test_faulty_integrations():
@@ -375,6 +418,12 @@ def test_gain_amplitudes_are_the_mean_of_each_scan(tmp_path, monkeypatch):
         np.testing.assert_allclose(
             np.abs(after[:, rows]), np.broadcast_to(mean, (2, rows.sum())), rtol=1e-5
         )
+
+
+@pytest.mark.parametrize("estimate", [{}, {"gains": {}}])
+def test_too_little_parallactic_angle_is_an_error(estimate):
+    with pytest.raises(RuntimeError, match="parallactic angle"):
+        _mean_stokes(estimate)
 
 
 def test_asdm_of_alma(tmp_path):

@@ -272,6 +272,18 @@ The holography step finds the pointing offset of each map, and the beam models h
 
    holography-reduction-pipeline <ASDM 1>,<ASDM 2>,<ASDM 3> --root-name <name> --on-axis-normalization --baseline-average-nearest all --products beam-model --row-width 125e6 --band B3
 
+A star map, whose cuts cross the source, has no dwells. Here the integrations of each crossing in which all antennas are less
+than 0.15 wavelengths per diameter from the source take the place of a dwell. Their phases are used, and the mean of their
+amplitudes over the map. If the correlator has written each window two times, as 64 slow channels and as a fast mean over the
+channels, the pipeline uses the fast data. The mean is made before any calibration, so a delay between X and Y makes XY and
+YX weaker, by up to 20 % at 1.8 GHz. The pipeline finds the loss of each baseline from the slow channels of the scan before
+the map and corrects it, and it flags integrations with a fault of the correlator. The pointing includes the errors of the
+encoders. A star map reaches further from the centre of the beam and supports a higher radial order:
+
+.. code-block::
+
+   holography-reduction-pipeline <ASDM 1>,<ASDM 2>,... --root-name <name> --on-axis-normalization --baseline-average-nearest all --products beam-model --row-width 125e6 --max-radial-order 14 --band B6
+
 Holography processing
 ###################
 

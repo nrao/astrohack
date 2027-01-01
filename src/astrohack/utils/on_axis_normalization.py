@@ -6,6 +6,7 @@ from astrohack.utils.tools import get_valid_state_ids
 
 ON_AXIS_INTENT = "CALIBRATE_PHASE"
 MAX_DIRECTION_DIFFERENCE = 1e-6  # rad
+MIN_DWELL = 1.0  # s
 
 
 def read_on_axis_dwells(
@@ -55,7 +56,7 @@ def read_on_axis_dwells(
     table_obj = ctables.table(ms_name, **options)  # noqa: F841, used by the query
     map_ants, ref_ants = ([int(ant) for ant in ants] for ants in (map_ants, ref_ants))
     ctb = ctables.taql(
-        f"select {data_column}, WEIGHT, FLAG, FLAG_ROW, ANTENNA1, ANTENNA2, TIME, SCAN_NUMBER from $table_obj "
+        f"select {data_column}, WEIGHT, FLAG, FLAG_ROW, ANTENNA1, ANTENNA2, TIME, INTERVAL, SCAN_NUMBER from $table_obj "
         f"where DATA_DESC_ID == {ddi} and {in_map}STATE_ID in {states} and FIELD_ID in {fields.tolist()} and "
         f"((ANTENNA1 in {map_ants} and ANTENNA2 in {ref_ants}) or "
         f"(ANTENNA1 in {ref_ants} and ANTENNA2 in {map_ants}))"
@@ -77,18 +78,31 @@ def read_on_axis_dwells(
         "time": ctb.getcol("TIME"),
         "dwell": ctb.getcol("SCAN_NUMBER"),
     }
-    ctb.close()
     if boresight_states:
-        dwells["dwell"] = number_dwells(dwells["time"])
+        dwells["dwell"] = number_dwells(
+            dwells["time"], np.median(ctb.getcol("INTERVAL"))
+        )
+        dwells["are_crossings"] = (
+            dwell_length(dwells["time"], dwells["dwell"]) < MIN_DWELL
+        )
+    ctb.close()
     return dwells
 
 
-def number_dwells(time):
-    """Number of the dwell of each row. A dwell ends where the next integration comes more than one step later"""
+def number_dwells(time, interval):
+    """Number of the dwell of each row. A dwell ends where the next integration comes more than one interval later"""
     times, index = np.unique(time, return_inverse=True)
-    step = np.diff(times)
-    is_new = step > 1.5 * np.median(step) if step.size else step
+    is_new = np.diff(times) > 1.5 * interval
     return np.concatenate([[0], np.cumsum(is_new)])[index]
+
+
+def dwell_length(time, dwell):
+    """Median time [s] between the first and the last integration of a dwell"""
+    numbers, index = np.unique(dwell, return_inverse=True)
+    first, last = np.full(numbers.size, np.inf), np.full(numbers.size, -np.inf)
+    np.minimum.at(first, index, time)
+    np.maximum.at(last, index, time)
+    return float(np.median(last - first))
 
 
 def normalize_on_axis(
@@ -99,7 +113,8 @@ def normalize_on_axis(
     The visibility matrix of a mapping antenna m and a reference antenna r is V(s) = J_m(s) B J_r^H, with the source B
     in the frame of the feeds. With the on-axis matrix V0 and X = B J_r^H, X V0^-1 V(s) X^-1 = J_m(0)^-1 J_m(s). The
     median of V0 over the baselines gives X for each dwell, since the calibration makes J_m(0) and J_r the identity,
-    in the mean over the antennas. X V0^-1 and X^-1 are interpolated in time between the dwells.
+    in the mean over the antennas. X V0^-1 and X^-1 are interpolated in time between the dwells. The crossings of a star
+    map are too short for the matrix of a baseline, and V0 X^-1 is the mean over the map.
 
     Args:
         vis_data (numpy.ndarray): visibilities [row, chan, pol]
@@ -153,6 +168,10 @@ def normalize_on_axis(
             np.nan
         )
     source = _median(np.array(list(on_axis.values())))
+    are_crossings = dwells.get("are_crossings", False)
+    if are_crossings:
+        # The antennas are not exactly on axis, which changes the amplitude
+        source /= np.trace(source, axis1=1, axis2=2)[:, None, None] / 2
 
     n_flagged = 0
     for (map_ant, ref_ant), matrix in on_axis.items():
@@ -163,6 +182,10 @@ def normalize_on_axis(
             n_flagged += 1
             continue
         left = source[good] @ np.linalg.inv(matrix[good])
+        if are_crossings:
+            left[:] = np.linalg.inv(
+                np.mean(matrix[good] @ np.linalg.inv(source[good]), axis=0)
+            )
         right = np.linalg.inv(source[good])
         left, right = (
             _interpolate(time[rows], dwell_time[good], part)[:, None]

@@ -89,6 +89,13 @@ _POLARIZATION = {
     },
 }
 
+# Largest frequency [GHz] and polynomial in log10 of the frequency [GHz] for the angle [deg], from 1 GHz. From equations
+# 10 and 12 of Perley et al. (2026), arXiv:2603.09001. The angle of 3C138 changes with time above 4 GHz
+_ANGLE = {
+    "3C138": (4, [-22.0, 95.4, -340, 534, -308]),
+    "3C286": (50, [26.1, 17.1, -16.1, 5.75]),
+}
+
 
 def identify_standard(direction):
     """Name of the calibrator at a J2000 direction (right ascension, declination) [rad], None if there is none"""
@@ -104,7 +111,11 @@ def linear_polarization(name, frequency, year):
     """Q/I and U/I of a calibrator at a frequency [Hz], from the measurement closest in time"""
     epochs = _POLARIZATION[name]
     table = np.array(epochs[min(epochs, key=lambda epoch: abs(epoch - year))]).T
-    fraction, angle = (np.interp(frequency / 1e9, table[0], row) for row in table[1:])
+    frequency = frequency / 1e9
+    fraction, angle = (np.interp(frequency, table[0], row) for row in table[1:])
+    limit, coefficients = _ANGLE[name]
+    if 1 <= frequency <= limit:
+        angle = np.polynomial.Polynomial(coefficients)(np.log10(frequency))
     q_plus_iu = fraction / 100 * np.exp(2j * np.radians(angle))
     return q_plus_iu.real, q_plus_iu.imag
 

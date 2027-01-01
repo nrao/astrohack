@@ -42,7 +42,7 @@ def test_centered_leakages_give_the_same_cross_hands():
 
 
 def test_polarization_of_the_standards():
-    """The calibrators are found by their direction, and 3C286 has an angle of 33 degrees at 3 GHz."""
+    """The calibrators are found by their direction, and the angles are those of Perley et al. (2026)."""
     direction = np.radians([202.784533, 30.509155])
     assert identify_standard(direction) == "3C286"
     assert identify_standard(direction + np.radians(0.1)) is None
@@ -50,7 +50,15 @@ def test_polarization_of_the_standards():
     assert identify_standard(direction - [2 * np.pi, 0]) == "3C286"
     q, u = linear_polarization("3C286", 2.95e9, 2014.4)
     np.testing.assert_allclose(np.hypot(q, u), 0.108)
-    np.testing.assert_allclose(np.degrees(np.arctan2(u, q)) / 2, 33)
+    for name, frequency, angle in [
+        ("3C286", 2.95, 31.18),
+        ("3C286", 4.5, 32.0),
+        ("3C138", 2, -12.05),
+        ("3C138", 2.95, -11.86),
+        ("3C138", 4.5, -11),
+    ]:
+        q, u = linear_polarization(name, frequency * 1e9, 2014.4)
+        np.testing.assert_allclose(np.degrees(np.arctan2(u, q)) / 2, angle, atol=0.05)
 
 
 @pytest.mark.parametrize("unpolarized", ["3C84", "3C147"])
@@ -158,7 +166,8 @@ def test_solved_channels():
     assert solved_channels(flags, times, 4) == ""
 
 
-def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
+def test_tables_of_the_cross_hand_calibration(monkeypatch):
+    """Channels without a bandpass are flagged, and the ionosphere is not applied to the mapping scans"""
     calls = []
 
     def record(task, parameters, *args, **kwargs):
@@ -188,17 +197,24 @@ def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "prepare_cross_hand_calibration",
-        lambda *_: (["antpos", "gceff"], calibrators),
+        lambda *_: (["antpos", "gceff", "tecim"], calibrators),
     )
     parameters = defaultdict(
         str,
         calibrate_cross_hands=True,
         full_spwmap=[0],
         bandpass_cal_name="bandpass",
+        tecim_cal_name="tecim",
     )
     pipeline.run_casa_calibration(parameters, None)
     after = [(task, p) for task, p in calls if "bandpass" in p.get("gaintable", [])]
-    assert [task for task, _ in after] == ["gaincal", "polcal", "polcal", "applycal"]
+    assert [task for task, _ in after] == [
+        "gaincal",
+        "polcal",
+        "polcal",
+        *["applycal"] * 2,
+    ]
+    assert ["tecim" in p["gaintable"] for _, p in after] == [True] * 4 + [False]
     for _, p in after:
         assert len(p["gaintable"]) == len(p["spwmap"]) == len(p["interp"])
         flagged = [

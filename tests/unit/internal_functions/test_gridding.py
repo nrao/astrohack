@@ -1,12 +1,18 @@
 import shutil
 
 import numpy as np
+import pytest
 import toolviper
 
 from astrohack import get_proper_telescope, open_holog
-from astrohack.utils.constants import clight
-from astrohack.utils.gridding import grid_1d_data, grid_beam, gridding_correction
-from astrohack.utils.ray_tracing_general import simple_axis
+from astrohack.utils.algorithms import find_peak_beam_value
+from astrohack.utils.constants import clight, sig_2_fwhm
+from astrohack.utils.gridding import (
+    _compute_beam_size,
+    grid_1d_data,
+    grid_beam,
+    gridding_correction,
+)
 from astrohack.utils.verification_tools import (
     add_data_folder_to_names_in_class,
     are_dicts_close,
@@ -105,6 +111,7 @@ class TestGridAlgorithms:
             m_axis,
             grid_corr,
             obs_sum,
+            _,
         ) = grid_beam_tuple_return
 
         n_chan = expected_shape[1]
@@ -191,10 +198,10 @@ class TestGridAlgorithms:
 
         ref_freq_axis = self.ant_ddi_xdt[self.map_key].chan.values
         ref_center_values = [
-            0.2780216888736269 + 0.0029742640382882136j,
-            0.005223369026628943 + 0.018311068461403537j,
-            -0.007586815158936162 + 0.006465368831061344j,
-            0.2863594496065688 + 0.015925966825276847j,
+            0.9870603238544596 + 0.08490061918271373j,
+            0.01177858242392608 + 0.059430902896834246j,
+            0.016156418682145953 + 0.013601381700241347j,
+            1.0043289731609018 + 0.09999956693742647j,
         ]
         self.beam_grid_assertions(
             self.beam_no_avg_shape, ref_center_values, ref_freq_axis, mode, return_tuple
@@ -216,10 +223,10 @@ class TestGridAlgorithms:
 
         ref_freq_axis = np.average(self.ant_ddi_xdt[self.map_key].chan.values)
         ref_center_values = [
-            0.2555271590565431 + 0.013577819885576325j,
-            0.006690232199874844 - 0.0004646980470803373j,
-            -0.008884407577565362 + 0.005418552363686883j,
-            0.2589463980023335 + 0.013353365347169917j,
+            0.9928994415407426 + 0.10238129847889901j,
+            0.0002631914105488678 + 0.03410979777868608j,
+            0.011139202939681956 + 0.0007261924187713235j,
+            0.9963165072141907 + 0.10503111488879109j,
         ]
         self.beam_grid_assertions(
             self.beam_avg_shape, ref_center_values, ref_freq_axis, mode, return_tuple
@@ -241,10 +248,10 @@ class TestGridAlgorithms:
 
         ref_freq_axis = self.ant_ddi_xdt[self.map_key].chan.values
         ref_center_values = [
-            0.37580005477133005 + 0.019891983361750222j,
-            0.013640750479123904 + 0.01227407036248688j,
-            -0.011975895008132082 + 0.01375238260072988j,
-            0.3630087962254655 + 0.015249794836502932j,
+            0.992047058827335 + 0.06589682057869428j,
+            -0.0025836235667720006 + 0.04638493375726271j,
+            0.021930680895368093 + 0.022291077290549573j,
+            1.0035879301269095 + 0.06616752306330287j,
         ]
         self.beam_grid_assertions(
             self.beam_no_avg_shape,
@@ -270,10 +277,10 @@ class TestGridAlgorithms:
 
         ref_freq_axis = np.average(self.ant_ddi_xdt[self.map_key].chan.values)
         ref_center_values = [
-            0.33047897570338663 + 0.018859501335040586j,
-            0.005984131375211977 + 0.0023096517403009068j,
-            -0.005063436214969807 + 0.010002728960915877j,
-            0.323584178032157 + 0.017291480615071117j,
+            0.9964494886939387 + 0.0715591363951358j,
+            0.0012253972775365838 + 0.036807113047007164j,
+            0.012474653196933961 + 0.0017866436709559695j,
+            0.9981079635550084 + 0.0758877003908355j,
         ]
         self.beam_grid_assertions(
             self.beam_avg_shape,
@@ -283,41 +290,73 @@ class TestGridAlgorithms:
             return_tuple,
         )
 
-    def test_gaussian_convolution_grid_correction(self):
-        fake_aperture = np.full([1, 1, 1, 512, 512], 1.0 + 0j)
-        fake_axis = simple_axis([-15, 15], 0.06458)
+    def test_grid_beam_normalization(self):
+        beam_grid, _, _, pol_axis, *_ = grid_beam(
+            ant_ddi_xdt=self.ant_ddi_xdt,
+            grid_size=self.grid_size,
+            sky_cell_size=self.cell_size,
+            avg_chan=False,
+            telescope=self.vla,
+            chan_tol_fac=self.chan_tolerance_factor,
+            grid_interpolation_mode="gaussian",
+            observation_summary=self.obs_sum,
+            label="Test normalization",
+        )
+
+        i_rr = list(pol_axis).index("RR")
+        i_ll = list(pol_axis).index("LL")
+        for i_chan in range(beam_grid.shape[1]):
+            rr_peak = find_peak_beam_value(beam_grid[0, i_chan, i_rr], scaling=0.25)
+            ll_peak = find_peak_beam_value(beam_grid[0, i_chan, i_ll], scaling=0.25)
+            assert np.isclose((np.abs(rr_peak) + np.abs(ll_peak)) / 2, 1.0), (
+                f"Mean parallel hand peak of channel {i_chan} is not 1"
+            )
+
+    @pytest.mark.parametrize("n_pix", [512, 511])
+    def test_gaussian_convolution_grid_correction(self, n_pix):
+        """The correction is the inverse of the kernel's Fourier transform, centred on index N // 2 of the aperture."""
         vla = get_proper_telescope("vla")
         reference_lambda = 0.03
         freq = clight / reference_lambda
         cell_size = 0.85 * reference_lambda / vla.diameter
-        sky_cell_size = np.array([-cell_size, cell_size])
-
+        axis = np.arange(n_pix)
         corr_aperture = gridding_correction(
-            fake_aperture, freq, vla.diameter, sky_cell_size, fake_axis, fake_axis
+            np.ones([1, 1, 1, n_pix, n_pix], dtype=complex),
+            freq,
+            vla.diameter,
+            np.array([-cell_size, cell_size]),
+            axis,
+            axis,
         )
 
-        reference_values = [
-            [[256, 256], 1.0000487915970857 + 0j],
-            [[310, 256], 1.0709547299089732 + 0j],
-            [[128, 12], 6.490130669999345 + 0j],
-            [[256, 140], 1.3965017152774735 + 0j],
-            [[500, 256], 4.2229619313395865 + 0j],
-        ]
+        # The kernel exp(-(x / width)**2) has the transform exp(-(pi * width * u)**2)
+        width = _compute_beam_size(vla.diameter, freq) / sig_2_fwhm / cell_size
+        transform = np.exp(-((np.pi * width * (axis - n_pix // 2) / n_pix) ** 2))
+        np.testing.assert_allclose(
+            corr_aperture[0, 0, 0] * np.outer(transform, transform), 1.0, rtol=1e-9
+        )
 
-        for idx, val in reference_values:
-            assert np.isclose(corr_aperture[0, 0, 0, *idx], val), (
-                f"Aperture correction at {idx} is not what was expected"
-            )
+    @pytest.mark.parametrize("dest_delta", [0.1, 0.05, 0.025, 0.07])
+    def test_1d_linear_gridding(self, dest_delta):
+        """The mean of a steady motion over an interval is its value in the middle, wherever the samples lie."""
+        dest_x_axis = np.arange(1, 999, dest_delta)
+        # One sample occurs twice
+        orig_x_axis = np.insert(self.orig_x_axis, 5000, self.orig_x_axis[5000])
+        resamp_y = grid_1d_data(
+            dest_x_axis,
+            orig_x_axis,
+            [np.stack([orig_x_axis, -2 * orig_x_axis], axis=1)],
+            "linear",
+            "test origin",
+            "test linear",
+            gaussian_fallback=False,
+        )
+        np.testing.assert_allclose(
+            resamp_y[0], np.stack([dest_x_axis, -2 * dest_x_axis], axis=1), atol=1e-9
+        )
 
-    def test_1d_linear_gridding(self):
-        method = "linear"
-        self.resample_weight_test(method, True, 1.0)
-
-        self.resample_weight_test(method, False, [1.0, 2.0, 3.0])
-
-        self.resample_nan_count(method, False, 3)
-
-        self.resample_nan_count(method, True, 0)
+        # An irregular axis leaves no NaN
+        self.resample_nan_count("linear", False, 0)
 
     def test_1d_linear_gridding_gaussian_fallback(self):
         """Test that the Gaussian fallback of linear resampling returns normalized values"""

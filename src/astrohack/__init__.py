@@ -9,6 +9,7 @@ from rich.traceback import install
 from toolviper.utils.logger import setup_logger
 
 from astrohack.antenna.telescope import get_proper_telescope as get_proper_telescope
+from astrohack.beam_model import beam_model as beam_model
 from astrohack.beamcut import beamcut as beamcut
 from astrohack.cassegrain_ray_tracing import (
     apply_holog_phase_fitting_to_rt_xds as apply_holog_phase_fitting_to_rt_xds,
@@ -26,6 +27,10 @@ from astrohack.cassegrain_ray_tracing import (
     plot_radial_projection_from_rt_xds as plot_radial_projection_from_rt_xds,
 )
 from astrohack.combine import combine as combine
+from astrohack.estimate_nf_distance import estimate_nf_distance as estimate_nf_distance
+from astrohack.extract_alma_nf_holog import (
+    extract_alma_nf_holog as extract_alma_nf_holog,
+)
 from astrohack.extract_holog import extract_holog as extract_holog
 from astrohack.extract_holog import generate_holog_obs_dict as generate_holog_obs_dict
 from astrohack.extract_locit import extract_locit as extract_locit
@@ -52,6 +57,9 @@ from astrohack.io.point_mds import AstrohackPointFile as AstrohackPointFile
 from astrohack.io.position_mds import AstrohackPositionFile as AstrohackPositionFile
 from astrohack.locit import locit as locit
 from astrohack.panel import panel as panel
+from astrohack.simulate_alma_nf_holog import (
+    simulate_alma_nf_holog as simulate_alma_nf_holog,
+)
 
 install(show_locals=False)
 

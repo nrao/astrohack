@@ -47,6 +47,16 @@
             "nullable": false,
             "allowed": ["linear", "gaussian"]
         },
+        "settling_time": {
+            "type": ["float", "int"],
+            "min": 0.0
+        },
+        "boresight_calibration":{
+            "type":["boolean"]
+        },
+        "on_axis_normalization": {
+            "type": ["boolean"]
+        },
         "parallel":{
             "type":["boolean"]
         },

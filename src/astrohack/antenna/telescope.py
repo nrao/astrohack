@@ -569,8 +569,10 @@ def get_proper_telescope(name: str, antenna_name: str = None):
             return RingedCassegrain.from_name("alma_dv")
         elif "da" in antenna_name:
             return RingedCassegrain.from_name("alma_da")
-        elif "tp" in antenna_name:
+        elif "tp" in antenna_name or "pm" in antenna_name:
             return RingedCassegrain.from_name("alma_tp")
+        elif "cm" in antenna_name:
+            return RingedCassegrain.from_name("aca_7m")
         else:
             raise ValueError(f"Unsupported antenna type for ALMA: {antenna_name}")
 

@@ -1,13 +1,16 @@
 import argparse
 import inspect
 import pathlib
+import re
 import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
+from astrohack.utils.algorithms import encoders_follow_offsets
 from astrohack.utils.text import (
     add_preformatted_text_file_to_html,
     format_duration,
@@ -257,6 +260,8 @@ def run_astrohack_function(
 
 def base_name_determination(param_dict: dict):
     if param_dict["root_name"] is None:
+        if "," in param_dict["filename"]:
+            raise ValueError("More than one ASDM needs a root name for the products")
         base_name = param_dict["filename"]
     else:
         base_name = param_dict["root_name"]
@@ -269,7 +274,13 @@ def base_name_determination(param_dict: dict):
 def asdm_test_and_import(
     param_dict: dict, base_name: str, msger: MessageBoard, for_holography: bool = False
 ):
-    param_dict["is_asdm"] = file_is_asdm(param_dict["filename"])
+    from astrohack.utils.alma_calibration import import_alma_executions, is_alma_asdm
+
+    asdm_names = param_dict["filename"].split(",")
+    param_dict["is_asdm"] = all(file_is_asdm(name) for name in asdm_names)
+    is_alma = for_holography and all(is_alma_asdm(name) for name in asdm_names)
+    if len(asdm_names) > 1 and not is_alma:
+        raise ValueError("Only ASDMs of ALMA holographies can be reduced together")
 
     if param_dict["is_asdm"]:
         param_dict["ms_name"] = f"{base_name}.ms"
@@ -279,6 +290,15 @@ def asdm_test_and_import(
             execute_import = True
         if execute_import:
             msger.one_liner("Input is an ASDM, importing it...")
+            if is_alma:
+                import_alma_executions(
+                    asdm_names,
+                    param_dict["ms_name"],
+                    param_dict["quack_nchan"],
+                    param_dict["ncores"],
+                    msger,
+                )
+                return param_dict
             base_param_dict = {
                 "asdm": param_dict["filename"],
                 "vis": param_dict["ms_name"],
@@ -292,7 +312,6 @@ def asdm_test_and_import(
                         "savecmds": True,
                         "outfile": f"{param_dict['ms_name']}.online-flags.txt",
                         "with_pointing_correction": True,
-                        "applyflags": True,
                     }
                 )
 
@@ -301,12 +320,92 @@ def asdm_test_and_import(
                 base_param_dict,
                 msger,
             )
+            if for_holography:
+                apply_online_flags(
+                    param_dict["ms_name"], base_param_dict["outfile"], msger
+                )
         else:
             msger.one_liner("ASDM already imported, skipping import.")
     else:
         param_dict["ms_name"] = param_dict["filename"]
 
     return param_dict
+
+
+def keep_on_the_fly_data(
+    commands: list, scanning: set, mapping_scans: dict, other_scans: list
+) -> list:
+    """
+    Leave out the flags ANTENNA_NOT_ON_SOURCE in the mapping scans of an on-the-fly raster, in which they cover all the
+    data of most scanning antennas. In a raster with stops they mark the motion from one point to the next.
+    :param commands: Online flags of importasdm
+    :param scanning: Names of the antennas that scan the beam
+    :param mapping_scans: Scan number: first and last time [MJD, s]
+    :param other_scans: Scan numbers outside of the raster
+    :return: Flag commands
+    """
+    start, end = np.array(list(mapping_scans.values())).T
+    time_off_source = dict.fromkeys(scanning, 0.0)
+    off_source = []
+    for i_command, command in enumerate(commands):
+        antenna = re.search(r"antenna='(\w+)", command)[1]
+        if "ANTENNA_NOT_ON_SOURCE" in command and antenna in scanning:
+            first, last = (
+                _online_flag_time(time_str)
+                for time_str in re.search(r"timerange='([^']+)'", command)[1].split("~")
+            )
+            overlap = np.minimum(last, end) - np.maximum(first, start)
+            time_off_source[antenna] += np.sum(np.maximum(overlap, 0))
+            off_source.append(i_command)
+
+    if (
+        not off_source
+        or np.median(list(time_off_source.values())) < np.sum(end - start) / 2
+    ):
+        return commands
+    selection = f" scan='{','.join(map(str, other_scans))}'"
+    return [
+        command + selection if i_command in off_source else command
+        for i_command, command in enumerate(commands)
+        if other_scans or i_command not in off_source
+    ]
+
+
+def _online_flag_time(time_str):
+    day, time_of_day = time_str.rsplit("/", 1)
+    time = np.datetime64(f"{day.replace('/', '-')}T{time_of_day}")
+    return (time - np.datetime64("1858-11-17")) / np.timedelta64(1, "s")
+
+
+def apply_online_flags(ms_name: str, flag_file: str, msger: MessageBoard):
+    import casatools
+
+    msmd = casatools.msmetadata()
+    msmd.open(ms_name)
+    names = msmd.antennanames()
+    mapping_scans = {
+        int(scan): (np.min(times), np.max(times))
+        for scan in msmd.scansforintent("*MAP*ON_SOURCE")
+        for times in [msmd.timesforscan(int(scan))]
+    }
+    other_scans = [int(s) for s in msmd.scannumbers() if s not in mapping_scans]
+    msmd.done()
+
+    commands = pathlib.Path(flag_file).read_text().splitlines()
+    if mapping_scans:
+        times = np.array(list(mapping_scans.values()))
+        is_moving = find_scanning_antennas(
+            ms_name, len(names), (float(np.min(times)), float(np.max(times)))
+        )
+        scanning = {
+            name for name, moving in zip(names, is_moving, strict=True) if moving
+        }
+        commands = keep_on_the_fly_data(commands, scanning, mapping_scans, other_scans)
+    run_casatask(
+        "flagdata",
+        {"vis": ms_name, "mode": "list", "inpfile": commands, "flagbackup": False},
+        msger,
+    )
 
 
 def get_time_string_from_dict(time_dict, qa):
@@ -380,7 +479,9 @@ def create_parser_with_base_options(pipeline_type: str, stage_choices: list):
     )
 
     parser.add_argument(
-        "filename", type=str, help="Path to the input dataset to process."
+        "filename",
+        type=str,
+        help="Path to the input dataset to process, or a comma separated list of the ASDMs of an ALMA holography.",
     )
 
     parser.add_argument(
@@ -522,8 +623,8 @@ def basic_holography_parser(pipeline_type: str, stage_choices: list):
     parser.add_argument(
         "--baseline-average-nearest",
         default=1,
-        type=int,
-        help="Number of baselines to average for each mapping antenna (default is %(default)s)",
+        type=lambda value: value if value == "all" else int(value),
+        help="Number of baselines to average for each mapping antenna, or all (default is %(default)s)",
     )
 
     parser.add_argument(
@@ -552,6 +653,49 @@ def group_spws_by_base_band(spw_names: dict) -> list:
     return list(base_bands.values())
 
 
+def median_delays(
+    delays: np.ndarray,
+    flags: np.ndarray,
+    spws: np.ndarray,
+    antennas: np.ndarray,
+    base_bands: list,
+) -> np.ndarray:
+    """
+    Median of the delays of each antenna over the time and the spectral windows of a base band. The solutions of a
+    single spectral window scatter by about 0.2 ns in time, much more than the delay of an antenna changes
+    :param delays: Delays of the two polarizations, (2, solution)
+    :param flags: True for the delays without a solution, same shape
+    :param spws: Spectral window id of each solution
+    :param antennas: Antenna id of each solution
+    :param base_bands: Spectral window ids of each base band
+    :return: Delays, NaN for an antenna without a solution, same shape
+    """
+    base_band_of_spw = {
+        spw: i for i, base_band in enumerate(base_bands) for spw in base_band
+    }
+    groups = [np.array([base_band_of_spw[spw] for spw in spws]), antennas]
+    valid = pd.DataFrame(np.where(flags, np.nan, delays).T)
+    return valid.groupby(groups).transform("median").to_numpy().T
+
+
+def use_median_delays(caltable: str, base_bands: list) -> None:
+    """Replace the delays of a calibration table by the result of median_delays"""
+    import casatools
+
+    table = casatools.table()
+    table.open(caltable, nomodify=False)
+    delays = median_delays(
+        table.getcol("FPARAM")[:, 0],
+        table.getcol("FLAG")[:, 0],
+        table.getcol("SPECTRAL_WINDOW_ID"),
+        table.getcol("ANTENNA1"),
+        base_bands,
+    )[:, np.newaxis]
+    table.putcol("FPARAM", np.nan_to_num(delays))
+    table.putcol("FLAG", np.isnan(delays))
+    table.close()
+
+
 def rank_reference_antennas(
     names: list, positions: np.ndarray, good_data: np.ndarray, is_moving: np.ndarray
 ) -> list:
@@ -573,7 +717,8 @@ def rank_reference_antennas(
 def find_scanning_antennas(ms_name: str, n_ant: int, mapping_times) -> np.ndarray:
     """
     Find the antennas that scan the beam, which have pointing offsets in most samples. The antennas that track the
-    source can have a few, at the edges of the scans or in scans with an offset of the whole array.
+    source can have a few, at the edges of the scans or in scans with an offset of the whole array. Without online pointing
+    data the table can have the offsets for all antennas, and the encoders show which of them move.
     :param ms_name: Name of the measurement set
     :param n_ant: Number of antennas
     :param mapping_times: First and last time of the mapping scans
@@ -592,8 +737,23 @@ def find_scanning_antennas(ms_name: str, n_ant: int, mapping_times) -> np.ndarra
         samples = table.taql(mapping + condition)
         n_samples.append(np.bincount(samples.getcol("ANTENNA_ID"), minlength=n_ant))
         samples.close()
+    is_moving = n_samples[1] > n_samples[0] / 2
+
+    no_source = table.taql(mapping + " and any(TARGET != 0) limit 1").nrows() == 0
+    if no_source and table.taql(mapping + " and any(ENCODER != 0) limit 1").nrows():
+        for i_ant in np.flatnonzero(is_moving):
+            samples = table.taql(
+                mapping.replace("ANTENNA_ID", "TIME, ENCODER, POINTING_OFFSET", 1)
+                + f" and ANTENNA_ID == {i_ant}"
+            )
+            is_moving[i_ant] = encoders_follow_offsets(
+                samples.getcol("TIME"),
+                samples.getcol("ENCODER").T,
+                samples.getcol("POINTING_OFFSET")[:, 0].T,
+            )
+            samples.close()
     table.close()
-    return n_samples[1] > n_samples[0] / 2
+    return is_moving
 
 
 def choose_reference_antennas(ms_name: str, scans, spws, mapping_times) -> str:
@@ -650,8 +810,12 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
     # Fetch metadata from ms
     msmd = casatools.msmetadata()
     msmd.open(param_dict["ms_name"])
+    param_dict["telescope"] = msmd.observatorynames()[0]
+    is_alma = "ALMA" in param_dict["telescope"]
     cal_scans = msmd.scansforintent("*PHASE*")
-    mapping_scans = msmd.scansforintent("*MAP*ON_SOURCE")
+    if param_dict.get("calibrate_cross_hands"):
+        cal_scans = sorted({*cal_scans, *msmd.scansforintent("*POL_*")})
+    mapping_scans = msmd.scansforintent("*MAP*" if is_alma else "*MAP*ON_SOURCE")
     mapping_spw_list = msmd.spwsforintent("*MAP*")
     n_spw = msmd.nspw()
     mapping_times = msmd.timesforscans(mapping_scans)
@@ -688,25 +852,17 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
 
     fchan = param_dict["quack_nchan"]
     quacked_spws = {
-        i_spw: f"{i_spw}:{fchan}~{nchan - fchan}"
+        i_spw: f"{i_spw}:{fchan}~{nchan - fchan}" if nchan > 1 else str(i_spw)
         for i_spw, nchan in zip(mapping_spw_list, mapping_spw_nchan, strict=True)
     }
     param_dict["quacked_spw_selection"] = ",".join(quacked_spws.values())
 
     if pipeline_type == "holography":
-        param_dict["quacked_base_band_selection"] = [
-            ",".join(quacked_spws[i_spw] for i_spw in base_band)
-            for base_band in base_bands
-        ]
-        first_spw = {
-            i_spw: min(base_band) for base_band in base_bands for i_spw in base_band
-        }
-        param_dict["delay_spwmap"] = [
-            first_spw.get(i_spw, min(first_spw.values())) for i_spw in range(n_spw)
-        ]
+        param_dict["base_bands"] = base_bands
         param_dict["full_spwmap"] = list(range(n_spw))
 
-    if param_dict["refant"] is None:
+    # All antennas of ALMA observe the source between the rows of a map, their choice is a part of the calibration
+    if param_dict["refant"] is None and not is_alma:
         param_dict["refant"] = choose_reference_antennas(
             param_dict["ms_name"],
             cal_scans,

@@ -17,15 +17,19 @@ def holog(
     cell_size: float | int | np.ndarray | list[int] | None = None,
     padding_factor: int = 10,
     grid_interpolation_mode: str = "gaussian",
+    transform: str = "fft",
     chan_average: bool = True,
     chan_tolerance_factor: float = 0.005,
     scan_average: bool = True,
     alma_osf_pad: str | None = None,
+    nf_distance: float | None = None,
+    nf_focus_offset: float | None = None,
     ant: str | list[str] = "all",
     ddi: str | int | list[int] = "all",
     zernike_n_order: int = 4,
     phase_fit_engine: str = "perturbations",
-    phase_fit_control: list[bool] | tuple[bool] = (True, True, True, True, True),
+    phase_fit_control: list[bool] | tuple[bool] = (True, True, True, False, False),
+    phase_fit_sigma_clip: float | None = None,
     to_stokes: bool = True,
     overwrite: bool = False,
     parallel: bool = False,
@@ -64,6 +68,12 @@ def holog(
     preserving the small scales variations in the beam. Defaults to "gaussian".
     :type grid_interpolation_mode: str, optional. Available options: {"gaussian", "linear", "nearest", "cubic"}
 
+    :param transform: How far-field apertures are computed from the visibilities. 'fft' transforms the gridded beam \
+    with an FFT. 'direct' transforms the visibilities directly onto the same aperture axes, as AIPS HOLOG does with \
+    BPARM(6) = 2, without gridding or gridding correction; the beam images are still gridded. Near-field data always \
+    use the FFT. Defaults to "fft".
+    :type transform: str, optional. Available options: {"fft", "direct"}
+
     :param chan_average: Boolean dictating whether the channel average is computed and written to the output holog \
     file., defaults to True
     :type chan_average: bool, optional
@@ -76,8 +86,16 @@ def holog(
     :type scan_average: bool, optional
 
     :param alma_osf_pad: Pad on which the antenna was poitioned at the ALMA OSF (only relevant for ALMA near field \
-    holographies).
+    holographies), defaults to the antenna's station in the holog file.
     :type alma_osf_pad: str, optional
+
+    :param nf_distance: Distance in meters from the antenna to the near field transmitter, overrides the distance of \
+    the pad, defaults to the distance tabulated for the pad.
+    :type nf_distance: float, optional
+
+    :param nf_focus_offset: Axial offset in meters of the near field holography receiver from the focus, overrides \
+    the offset of the pad, defaults to the offset tabulated for the pad.
+    :type nf_focus_offset: float, optional
 
     :param ant: List of antennas/antenna to be processed, defaults to "all" when None, ex. ea25
     :type ant: list or str, optional
@@ -101,10 +119,21 @@ def holog(
         - [0]: pointing offset;
         - [1]: focus xy offsets;
         - [2]: focus z offset;
-        - [3]: subreflector tilt (off by default except for VLA and VLBA)
+        - [3]: subreflector tilt (only for VLA and VLBA)
         - [4]: cassegrain offset
 
+        The default is to fit the first three. The phase patterns of a subreflector tilt and of a cassegrain offset are \
+        combinations of the patterns of a pointing offset and an xy focus offset. Fitting them as well does not change \
+        the corrected phase, and leaves all four without separate values and errors.
+
     :type phase_fit_control: bool array, optional
+
+    :param phase_fit_sigma_clip: Leave pixels out of the phase fit when they deviate from it by more than this number of \
+    standard deviations, and fit again until there are no new ones. The standard deviation comes from the median of all \
+    deviations on the dish. Use this when some panels are far off. The fit otherwise takes a part of their deviation as \
+    pointing and focus offsets, and removes it from the corrected phase. A usual value is 3.5. Only used for far-field \
+    data and when phase_fit_engine is "perturbations". Defaults to None, which fits all pixels.
+    :type phase_fit_sigma_clip: float, optional
 
     :param to_stokes: Dictates whether polarization is computed according to stokes values., defaults to True
     :type to_stokes: bool, optional

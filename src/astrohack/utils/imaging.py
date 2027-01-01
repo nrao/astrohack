@@ -9,9 +9,9 @@ import scipy.ndimage
 import toolviper.utils.logger as logger
 from numba import njit
 
-from astrohack.utils.algorithms import calc_coords
+from astrohack.utils.algorithms import calc_coords, chunked_average
 from astrohack.utils.constants import clight, njit_caching
-from astrohack.utils.gridding import gridding_correction
+from astrohack.utils.gridding import _create_average_chan_map, gridding_correction
 
 
 def calculate_parallactic_angle_chunk(
@@ -86,6 +86,11 @@ def parallactic_derotation(data, parallactic_angle_dict):
     # This is the angle we will rotate the maps to.
     # median_angular_reference = parallactic_angle_dict[maps[0]].parallactic_samples[median_index]
 
+    # scipy.ndimage.rotate turns about (N - 1) / 2. Padding even axes by one pixel makes
+    # that index N // 2, the FFT origin.
+    n_l, n_m = data.shape[-2:]
+    pad_width = ((0, 0), (0, 0), (0, 1 - n_l % 2), (0, 1 - n_m % 2))
+
     for mapping, map_value in enumerate(maps):
         # median_angular_offset = median_angular_reference - parallactic_angle_dict[map_value].parallactic_samples[
         # median_index] median_angular_offset *= 180/np.pi
@@ -93,8 +98,11 @@ def parallactic_derotation(data, parallactic_angle_dict):
         # parallactic_angle = 360 - parallactic_angle_dict[map_value].parallactic_samples[median_index]*180/np.pi
 
         data[mapping] = scipy.ndimage.rotate(
-            input=data[mapping, ...], angle=90, axes=(3, 2), reshape=False
-        )
+            input=np.pad(data[mapping, ...], pad_width),
+            angle=90,
+            axes=(3, 2),
+            reshape=False,
+        )[..., :n_l, :n_m]
 
     return data
 
@@ -137,6 +145,83 @@ def calculate_far_field_aperture(
     return aperture_grid, u_axis, v_axis, aperture_cell_size, wavelength
 
 
+def calculate_far_field_aperture_direct(
+    ant_ddi_xdt,
+    beam_normalization,
+    u_axis,
+    v_axis,
+    wavelength,
+    avg_chan,
+    chan_tol_fac,
+    n_beam_cells,
+    label,
+):
+    """Calculates the aperture illumination pattern by a direct Fourier transform of the visibilities, as AIPS HOLOG
+    does with BPARM(6) = 2, on the aperture axes of the FFT path.
+
+    Each map's visibilities are averaged in channel chunks with their positions scaled to the reference frequency, as in
+    grid_beam, transformed with their weights and divided by the map's beam normalisation. l and m enter with the 90
+    degree rotation that parallactic_derotation applies in the FFT path. The weighted mean is multiplied by the number
+    of beam grid cells, the number of terms the FFT of the beam grid sums.
+
+    Args:
+        ant_ddi_xdt: Xarray DataTree containing the visibilities
+        beam_normalization: Divisor that normalised each map, channel and polarization of the gridded beam
+        u_axis: U axis of the aperture grid
+        v_axis: V axis of the aperture grid
+        wavelength: Representative wavelength
+        avg_chan: Average channels? (boolean)
+        chan_tol_fac: Frequency tolerance to chunk channels together
+        n_beam_cells: Number of cells of the beam grid
+        label: Data label for messages
+
+    Returns:
+        aperture grid [map, chan, pol, u, v]
+    """
+    start = time.time()
+    k_u = 2 * np.pi * u_axis / wavelength
+    k_v = 2 * np.pi * v_axis / wavelength
+    n_map, n_chan, n_pol = beam_normalization.shape
+    aperture_grid = np.zeros(
+        (n_map, n_chan, n_pol, u_axis.size, v_axis.size), dtype=complex
+    )
+    for i_map, map_xdt in enumerate(ant_ddi_xdt.values()):
+        freq_axis = map_xdt.chan.values
+        vis = np.nan_to_num(map_xdt.VIS.values)
+        weight = map_xdt.WEIGHT.values
+        lm = map_xdt.DIRECTIONAL_COSINES.values
+        if avg_chan:
+            avg_chan_map, avg_freq_axis = _create_average_chan_map(
+                freq_axis, chan_tol_fac
+            )
+            vis, weight = chunked_average(vis, weight, avg_chan_map, avg_freq_axis)
+            lm_scale = avg_freq_axis / np.mean(freq_axis)
+            o_chan = np.zeros(lm_scale.size, dtype=int)
+        else:
+            lm_scale = np.ones(freq_axis.size)
+            o_chan = np.arange(freq_axis.size)
+        weight_sum = np.zeros((n_chan, n_pol))
+        for i_chan, scale in enumerate(lm_scale):
+            u_phasor = np.exp(-1j * np.outer(k_u, scale * lm[:, 1]))
+            v_phasor = np.exp(1j * np.outer(k_v, scale * lm[:, 0]))
+            for i_pol in range(n_pol):
+                weighted_vis = weight[:, i_chan, i_pol] * vis[:, i_chan, i_pol]
+                aperture_grid[i_map, o_chan[i_chan], i_pol] += (
+                    u_phasor * weighted_vis
+                ) @ v_phasor.T
+                weight_sum[o_chan[i_chan], i_pol] += np.sum(weight[:, i_chan, i_pol])
+        denominator = weight_sum * beam_normalization[i_map] / n_beam_cells
+        aperture_grid[i_map] = np.divide(
+            aperture_grid[i_map],
+            denominator[..., None, None],
+            out=np.zeros_like(aperture_grid[i_map]),
+            where=denominator[..., None, None] != 0,
+        )
+    duration = time.time() - start
+    logger.debug(f"{label}: Direct far field aperture took {duration:.3} seconds")
+    return aperture_grid
+
+
 def calculate_near_field_aperture(
     grid,
     sky_cell_size,
@@ -161,7 +246,7 @@ def calculate_near_field_aperture(
         freq: Beam grid frequency axis
         telescope: telescope object with optical parameters
         apply_grid_correction: Apply grid correction (True for gaussian convolution of the beam)
-        apodize: Apodize beam to avoid boxing effects in the FFT (the dashed line cross)
+        apodize: Apodize beam to avoid boxing effects in the FFT (the dashed line cross), for the aperture phase only
         label: Data label for messages
 
     Returns:
@@ -169,29 +254,32 @@ def calculate_near_field_aperture(
     """
     logger.debug(f"{label}: Calculating near field aperture illumination pattern ...")
     start = time.time()
-    work_grid = grid.copy()
-
-    if apodize:
-        apodizer = _apodize_beam(work_grid[0, 0, 0, ...])
-        work_grid[0, 0, 0, ...] *= apodizer
-
-    padded_grid = _pad_beam_image(work_grid, padding_factor)
     wavelength = clight / freq[0]
     z_max = (telescope.diameter / 2) ** 2 / 4 / telescope.focus
     scale = 1.0 + (telescope.el_axis_off + z_max / 2.0) / distance
-    u_axis, v_axis, l_axis, m_axis, aperture_cell_size = _compute_axes(
-        padded_grid.shape, sky_cell_size, wavelength, scale=scale
-    )
-    aperture_grid = _compute_aperture_fft(padded_grid)
-
     factor = 2j * np.pi / wavelength
-    aperture_grid = _compute_non_fresnel_corrections(
-        padded_grid, aperture_grid, l_axis, m_axis, u_axis, v_axis, factor, distance
+    transform_args = (
+        padding_factor,
+        sky_cell_size,
+        wavelength,
+        scale,
+        factor,
+        distance,
+        freq,
+        telescope,
+        apply_grid_correction,
     )
-    if apply_grid_correction:
-        aperture_grid = gridding_correction(
-            aperture_grid, freq, telescope.diameter, sky_cell_size, u_axis, v_axis
-        )
+    aperture_grid, u_axis, v_axis, aperture_cell_size = _near_field_transform(
+        grid, *transform_args
+    )
+    # The apodization suppresses the outer aperture, so the amplitude comes from the beam without it
+    amp = np.absolute(aperture_grid[0, 0, 0, ...])
+
+    if apodize:
+        work_grid = grid.copy()
+        apodizer = _apodize_beam(work_grid[0, 0, 0, ...])
+        work_grid[0, 0, 0, ...] *= apodizer
+        aperture_grid, _, _, _ = _near_field_transform(work_grid, *transform_args)
 
     aperture_grid = _correct_phase_nf_effects(
         aperture_grid, u_axis, v_axis, distance, focus_offset, telescope.focus, factor
@@ -199,7 +287,6 @@ def calculate_near_field_aperture(
 
     #
     phase = np.angle(aperture_grid[0, 0, 0, ...])
-    amp = np.absolute(aperture_grid[0, 0, 0, ...])
     # dish horn_artefact = fit_dish horn_beam_artefact(amp, telescope.inlim, u_axis, v_axis)
     # amp -= dish horn_artefact
 
@@ -210,6 +297,77 @@ def calculate_near_field_aperture(
     duration = time.time() - start
     logger.debug(f"{label}: Near field aperture took {duration:.3} seconds")
     return aperture_grid, u_axis, v_axis, aperture_cell_size, wavelength
+
+
+def _near_field_transform(
+    grid,
+    padding_factor,
+    sky_cell_size,
+    wavelength,
+    scale,
+    factor,
+    distance,
+    freq,
+    telescope,
+    apply_grid_correction,
+):
+    """
+    Transform a near field beam grid to the aperture, with the non Fresnel and gridding corrections
+    Args:
+        grid: Beam grid
+        padding_factor: Padding factor of the beam grid
+        sky_cell_size: Sky cell size (radians)
+        wavelength: Representative wavelength
+        scale: Scale of the aperture axes
+        factor: 2j * pi / wavelength
+        distance: Distance to the holography tower
+        freq: Beam grid frequency axis
+        telescope: Telescope object with optical parameters
+        apply_grid_correction: Apply grid correction (True for gaussian convolution of the beam)
+
+    Returns:
+        aperture grid, u-coordinate array, v-coordinate array, aperture cell size
+    """
+    padded_grid = _pad_beam_image(grid, padding_factor)
+    u_axis, v_axis, l_axis, m_axis, aperture_cell_size = _compute_axes(
+        padded_grid.shape, sky_cell_size, wavelength, scale=scale
+    )
+    aperture_grid = _compute_aperture_fft(padded_grid)
+    aperture_grid = _compute_non_fresnel_corrections(
+        padded_grid, aperture_grid, l_axis, m_axis, u_axis, v_axis, factor, distance
+    )
+    if apply_grid_correction:
+        aperture_grid = gridding_correction(
+            aperture_grid, freq, telescope.diameter, sky_cell_size, u_axis, v_axis
+        )
+    return aperture_grid, u_axis, v_axis, aperture_cell_size
+
+
+# Tabulated Sigma GE and GH functions of the near field holography feed
+FEED_GH_TAB = [
+    13.33004 - 0.03155j,
+    -1.27077 + 0.00656j,
+    0.38349 - 0.17755j,
+    0.78041 - 0.11238j,
+    -0.54821 + 0.16739j,
+    -0.68021 + 0.11472j,
+    1.05341 - 0.01921j,
+    -0.80119 + 0.06443j,
+    0.36258 - 0.01845j,
+    -0.07905 + 0.00515j,
+]
+FEED_GE_TAB = [
+    12.79400 + 2.27305j,
+    1.06279 - 0.56235j,
+    -1.92694 - 1.72309j,
+    1.79152 - 0.08008j,
+    0.09406 + 0.46197j,
+    -2.82441 - 1.06010j,
+    2.77077 + 1.02349j,
+    -1.74437 - 0.45956j,
+    0.62276 + 0.11504j,
+    -0.11176 + 0.01616j,
+]
 
 
 def _feed_correction(phase, u_axis, v_axis, focal_length, nk=10):
@@ -225,32 +383,6 @@ def _feed_correction(phase, u_axis, v_axis, focal_length, nk=10):
     Returns:
 
     """
-    # Tabulated Sigma GE and GH functions:
-    gh_tab = [
-        13.33004 - 0.03155j,
-        -1.27077 + 0.00656j,
-        0.38349 - 0.17755j,
-        0.78041 - 0.11238j,
-        -0.54821 + 0.16739j,
-        -0.68021 + 0.11472j,
-        1.05341 - 0.01921j,
-        -0.80119 + 0.06443j,
-        0.36258 - 0.01845j,
-        -0.07905 + 0.00515j,
-    ]
-    ge_tab = [
-        12.79400 + 2.27305j,
-        1.06279 - 0.56235j,
-        -1.92694 - 1.72309j,
-        1.79152 - 0.08008j,
-        0.09406 + 0.46197j,
-        -2.82441 - 1.06010j,
-        2.77077 + 1.02349j,
-        -1.74437 - 0.45956j,
-        0.62276 + 0.11504j,
-        -0.11176 + 0.01616j,
-    ]
-
     umesh, vmesh = np.meshgrid(u_axis, v_axis)
     radius2 = umesh**2 + vmesh**2
     theta2 = radius2 / 4 / focal_length**2
@@ -264,8 +396,8 @@ def _feed_correction(phase, u_axis, v_axis, focal_length, nk=10):
     for k in range(nk):
         zz_term *= z_term
         costh = zz_term.real
-        geth += ge_tab[k] * costh
-        ghth += gh_tab[k] * costh
+        geth += FEED_GE_TAB[k] * costh
+        ghth += FEED_GH_TAB[k] * costh
     phi = np.arctan2(vmesh, umesh)
     gain = geth * np.sin(phi) ** 2 + ghth * np.cos(phi) ** 2
     feed_phase = np.angle(gain)

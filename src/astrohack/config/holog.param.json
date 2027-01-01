@@ -24,6 +24,10 @@
             "type":["str"],
             "allowed": ["linear", "nearest", "cubic", "gaussian"]
         },
+        "transform":{
+            "type":["str"],
+            "allowed": ["fft", "direct"]
+        },
         "chan_average":{
             "type":["boolean"]
         },
@@ -36,6 +40,15 @@
         },
         "alma_osf_pad": {
             "type": ["str"],
+            "nullable": true
+        },
+        "nf_distance": {
+            "type": ["float", "int"],
+            "nullable": true,
+            "min": 1e-15
+        },
+        "nf_focus_offset": {
+            "type": ["float", "int"],
             "nullable": true
         },
         "ant":{
@@ -63,6 +76,11 @@
             "type":["tuple", "list", "ndarray"],
             "minlength": 5,
             "maxlength": 5
+        },
+        "phase_fit_sigma_clip":{
+            "type":["float", "int"],
+            "nullable": true,
+            "min": 1
         },
         "to_stokes":{
             "type":["boolean"]

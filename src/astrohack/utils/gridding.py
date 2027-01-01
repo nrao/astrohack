@@ -53,8 +53,9 @@ def grid_beam(
         label: label to be used in messages
 
     Returns:
-        The gridded beam, its time centroid, frequency axis, polarization axis, L and M axes and a boolean about the
-        necessity of gridding corrections after fourier transform.
+        The gridded beam, its time centroid, frequency axis, polarization axis, L and M axes, a boolean about the
+        necessity of gridding corrections after fourier transform, the observation summary and the divisor that
+        normalised each map, channel and polarization.
     """
 
     n_holog_map = len(ant_ddi_xdt.keys())
@@ -83,6 +84,7 @@ def grid_beam(
     l_axis, m_axis, l_grid, m_grid, beam_grid = _create_beam_grid(
         grid_size, sky_cell_size, n_chan, n_pol, n_holog_map
     )
+    beam_normalization = np.ones(beam_grid.shape[:3], dtype=complex)
     scipy_interp = ["linear", "nearest", "cubic"]
 
     time_centroid = []
@@ -139,8 +141,10 @@ def grid_beam(
         time_centroid_index = map_xdt.sizes["time"] // 2
         time_centroid.append(map_xdt.coords["time"][time_centroid_index].values)
 
-        beam_grid[holog_map_index, ...] = _normalize_beam(
-            beam_grid[holog_map_index, ...], n_chan, pol_axis, datalabel=label
+        beam_grid[holog_map_index, ...], beam_normalization[holog_map_index] = (
+            _normalize_beam(
+                beam_grid[holog_map_index, ...], n_chan, pol_axis, datalabel=label
+            )
         )
 
     return (
@@ -152,6 +156,7 @@ def grid_beam(
         m_axis,
         grid_corr,
         observation_summary,
+        beam_normalization,
     )
 
 
@@ -256,12 +261,14 @@ def _normalize_beam(beam_grid, n_chan, pol_axis, datalabel):
         pol_axis: polarization axis
 
     Returns:
-        Normalized beam grid
+        Normalized beam grid, and the divisor applied to each channel and polarization
     """
+    divisor = np.ones(beam_grid.shape[:2], dtype=complex)
     if "I" in pol_axis:
         i_i = get_str_idx_in_list("I", pol_axis)
         i_peak = find_peak_beam_value(beam_grid[0, i_i, ...], scaling=0.25)
         beam_grid[0, i_i, ...] /= i_peak
+        divisor[0, i_i] = i_peak
     else:
         if "RR" in pol_axis:
             i_p1 = get_str_idx_in_list("RR", pol_axis)
@@ -286,14 +293,16 @@ def _normalize_beam(beam_grid, n_chan, pol_axis, datalabel):
                 logger.error(f"{datalabel}: Has gridding problems!")
                 raise ValueError(f"{datalabel}: Has gridding problems!")
 
-            normalization = np.abs(0.5 * (p1_peak + p2_peak))
+            # Mean of the amplitudes: the complex mean is too small when the hands differ in phase
+            normalization = 0.5 * (np.abs(p1_peak) + np.abs(p2_peak))
 
             if normalization == 0:
                 logger.warning("Peak of zero found! Setting normalization to unity.")
                 normalization = 1
 
-                beam_grid[chan, ...] /= normalization
-    return beam_grid
+            beam_grid[chan, ...] /= normalization
+            divisor[chan, :] = normalization
+    return beam_grid, divisor
 
 
 def _create_average_chan_map(freq_chan, chan_tolerance_factor):
@@ -360,17 +369,11 @@ def grid_1d_data(
         check_is_proper_shape(datum, [orig_ax.shape[0], second_dim_len])
 
     dest_delta = np.median(np.diff(dest_ax))
-    orig_delta = np.median(np.diff(orig_ax))
 
     if method == "linear":
-        if orig_delta < dest_delta:
-            new_y_data, weights = _linear_interpolate_under_sample(
-                dest_ax, orig_ax, dest_delta, y_data
-            )
-        else:
-            new_y_data, weights = _liner_interpolate_over_sample(
-                dest_ax, orig_ax, orig_delta, y_data
-            )
+        new_y_data, weights = _mean_of_linear_interpolant(
+            dest_ax, orig_ax, dest_delta, y_data
+        )
 
     elif method == "gaussian":
         new_y_data, weights = _gaussian_convolution_1d_jit(
@@ -429,52 +432,41 @@ def _create_new_data_and_weights(dest_ax, y_data):
 
 
 @njit(cache=njit_caching, nogil=True)
-def _get_ordered_axis_index(coor, i_pos, axis, half_int):
-    if i_pos == axis.shape[0]:
-        return -1
-    while coor > axis[i_pos] + half_int:
-        i_pos += 1
-        if i_pos == axis.shape[0]:
-            return -1
-    return i_pos
+def _mean_of_linear_interpolant(dest_ax, orig_ax, dest_delta, y_data):
+    """
+    Mean over an interval of dest_delta around each point of dest_ax of the straight lines between the points of y_data.
+    A mean of the points inside the interval would depend on the rounding of points that lie on its edges.
+    Args:
+        dest_ax: Ordered destination axis
+        orig_ax: Ordered axis of y_data
+        dest_delta: Length of the interval
+        y_data: Y data list
 
-
-@njit(cache=njit_caching, nogil=True)
-def _linear_interpolate_under_sample(dest_ax, orig_ax, dest_delta, y_data):
-    half_int_dest = dest_delta / 2
-
+    Returns:
+        Integral over the part of the interval that lies inside orig_ax, and the length of this part
+    """
     new_y_data, weights = _create_new_data_and_weights(dest_ax, y_data)
 
-    i_dest = 0
-    for i_orig, coor in enumerate(orig_ax):
-        if coor < dest_ax[i_dest] - half_int_dest:
-            continue
-        else:
-            i_dest = _get_ordered_axis_index(coor, i_dest, dest_ax, half_int_dest)
-            if i_dest < 0:
-                break
-
-        weights[i_dest] += 1
-        for i_data, datum in enumerate(y_data):
-            for i_3dim in range(new_y_data.shape[2]):
-                new_y_data[i_data, i_dest, i_3dim] += datum[i_orig, i_3dim]
-
-    return new_y_data, weights
-
-
-@njit(cache=njit_caching, nogil=True)
-def _liner_interpolate_over_sample(dest_ax, orig_ax, orig_delta, y_data):
-    half_int_orig = orig_delta / 2
-    new_y_data, weights = _create_new_data_and_weights(dest_ax, y_data)
-
-    i_orig = 0
     for i_dest, coor in enumerate(dest_ax):
-        i_orig = _get_ordered_axis_index(coor, i_orig, orig_ax, half_int_orig)
-
-        weights[i_dest] += 1
-        for i_data, datum in enumerate(y_data):
-            for i_3dim in range(new_y_data.shape[2]):
-                new_y_data[i_data, i_dest, i_3dim] += datum[i_orig, i_3dim]
+        start = max(coor - dest_delta / 2, orig_ax[0])
+        stop = min(coor + dest_delta / 2, orig_ax[-1])
+        i_orig = max(np.searchsorted(orig_ax, start, side="right") - 1, 0)
+        while i_orig < orig_ax.shape[0] - 1 and orig_ax[i_orig] < stop:
+            lower = max(start, orig_ax[i_orig])
+            upper = min(stop, orig_ax[i_orig + 1])
+            if upper > lower:
+                # The mean of a straight line is its value in the middle
+                fraction = ((lower + upper) / 2 - orig_ax[i_orig]) / (
+                    orig_ax[i_orig + 1] - orig_ax[i_orig]
+                )
+                weights[i_dest] += upper - lower
+                for i_data, datum in enumerate(y_data):
+                    for i_3dim in range(new_y_data.shape[2]):
+                        new_y_data[i_data, i_dest, i_3dim] += (upper - lower) * (
+                            (1 - fraction) * datum[i_orig, i_3dim]
+                            + fraction * datum[i_orig + 1, i_3dim]
+                        )
+            i_orig += 1
 
     return new_y_data, weights
 
@@ -713,9 +705,10 @@ def _compute_kernel_correction(kernel, grid_size):
     correction = np.zeros(grid_size)
     ker_val = kernel["kernel"]
     bias = kernel["bias"]
-    m_point = grid_size / 2 + 1
+    # Zero frequency lies at index N // 2, and one cell of the output grid is 1 / N cycles per sky cell
+    m_point = grid_size // 2
 
-    kw_coeff = np.pi / m_point / kernel["oversampling"]
+    kw_coeff = 2 * np.pi / grid_size / kernel["oversampling"]
     for i_kern in range(ker_val.shape[0]):
         if ker_val[i_kern] > 1e-30:
             kx_coeff = kw_coeff * (i_kern - bias)
@@ -758,8 +751,8 @@ def _get_normalized_correction(u_corr, v_corr):
     """
     u_size = u_corr.shape[0]
     v_size = v_corr.shape[0]
-    u_mid = int(np.floor(u_size / 2) + 1)
-    v_mid = int(np.floor(v_size / 2) + 1)
+    u_mid = u_size // 2
+    v_mid = v_size // 2
     norm_coeff = u_corr[u_mid] * v_corr[v_mid]
     norm_corr = np.zeros((u_size, v_size), dtype=types.float64)
     for i_u in range(u_size):

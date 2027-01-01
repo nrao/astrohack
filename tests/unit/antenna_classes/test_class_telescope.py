@@ -42,6 +42,10 @@ class TestClassTelescope:
 
         alma_tp = get_proper_telescope("ALMA", "TP3")
         assert alma_tp.name == "ALMA TP", "ALMA TP is not properly initialized"
+        assert get_proper_telescope("ALMA", "PM03").name == "ALMA TP"
+
+        alma_cm = get_proper_telescope("ALMA", "CM05")
+        assert alma_cm.name == "ACA 7m", "ACA 7m is not properly initialized"
 
         with pytest.raises(Exception):
             alma_ns = get_proper_telescope("ALMA")

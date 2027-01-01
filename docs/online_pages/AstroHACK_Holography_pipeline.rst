@@ -1,7 +1,7 @@
 Holography data reduction pipeline
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-AstroHACK provides an executable script for the reduction of holography data from the VLA, which is installed by pip somewhere in the PATH. This script has 5 main stages:
+AstroHACK provides an executable script for the reduction of holography data from the VLA, and for the beams of ALMA antennas from astronomical holography. It is installed by pip somewhere in the PATH. This script has 5 main stages:
 
 #. ASDM import to ms (if data set has not yet been imported to an MS).
 
@@ -30,7 +30,7 @@ The pipeline has been written with a simple command line interface that expects 
 
     usage: holography-reduction-pipeline [-h] [-r ROOT_NAME] [-s SPW] [-a ANTENNA] [-n NCORES] [-m MEMORY_PER_CORE]
                                          [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}] [-o] [-y] [--reimport-asdm]
-                                         [--starting-stage {calibration,extract_pointing,extract_holog,holog,panel,exports,report}]
+                                         [--starting-stage {calibration,extract_pointing,extract_holog,beam_model,holog,panel,exports,report}]
                                          [--dpi DPI] [-d DATA_COLUMN] [--plot-pointing] [--exclude-bad-antennas EXCLUDE_BAD_ANTENNAS]
                                          [-q QUACK_NCHAN] [-f HOLOGRAPHY_FIELD] [--baseline-average-nearest BASELINE_AVERAGE_NEAREST]
                                          [--pointing-interpolation-method {linear,gaussian}] [--grid-size GRID_SIZE]
@@ -42,6 +42,10 @@ The pipeline has been written with a simple command line interface that expects 
                                          [--deviation-unit {km,mi,m,yd,ft,in,cm,mm,um,mils}] [--amplitude-colormap AMPLITUDE_COLORMAP]
                                          [--phase-like-colormap PHASE_LIKE_COLORMAP] [-u {km,mi,m,yd,ft,in,cm,mm,um,mils}]
                                          [--threshold THRESHOLD] [--combined_threshold COMBINED_THRESHOLD]
+                                         [--products {panels,beam-model,all}] [--max-radial-order MAX_RADIAL_ORDER]
+                                         [--row-width ROW_WIDTH] [--band BAND] [--label LABEL]
+                                         [--calibrate-cross-hands]
+                                         [--on-axis-normalization]
                                          filename [refant]
 
     Holography reduction pipeline
@@ -69,7 +73,7 @@ The pipeline has been written with a simple command line interface that expects 
       -o, --overwrite       Overwrite existing files if found
       -y, --assume-yes      Assume yes on proceed.
       --reimport-asdm       Forcefully re-import the asdm file is the ms already exists (default: False)
-      --starting-stage {calibration,extract_pointing,extract_holog,holog,panel,exports,report}
+      --starting-stage {calibration,extract_pointing,extract_holog,beam_model,holog,panel,exports,report}
                             Starting stage in which to start processing (default: calibration).
       --dpi DPI             Dots Per Inch for plotting, default is 300
       -d DATA_COLUMN, --data-column DATA_COLUMN
@@ -83,7 +87,7 @@ The pipeline has been written with a simple command line interface that expects 
       -f HOLOGRAPHY_FIELD, --holography-field HOLOGRAPHY_FIELD
                             Field Id or name containing holography data (default is to determine it from data)
       --baseline-average-nearest BASELINE_AVERAGE_NEAREST
-                            Number of baselines to average for each mapping antenna (default is 1)
+                            Number of baselines to average for each mapping antenna, or all (default is 1)
       --pointing-interpolation-method {linear,gaussian}
                             Interpolation method to use for matching pointing and visibilities, default is linear
       --grid-size GRID_SIZE
@@ -123,6 +127,22 @@ The pipeline has been written with a simple command line interface that expects 
                             Threshold above which to include panel screws in --screw-unit (default is 15.0)
       --combined_threshold COMBINED_THRESHOLD
                             Threshold on the sum of all panel screws in a panel in --screw-unit (default is 45.0)
+      --products {panels,beam-model,all}
+                            Products to make from the extracted holographies: panel adjustments, Zernike models of the beam in an
+                            antenna response model store, or both (default is panels). There is no report for the beam models.
+      --max-radial-order MAX_RADIAL_ORDER
+                            Highest radial order of the Zernike models of the beam (default is 10)
+      --row-width ROW_WIDTH
+                            Width in Hz of the frequency rows of the beam models, the default is one row for each spectral window.
+      --band BAND           Receiver band for the names and attributes of the beam models, e.g.: S
+      --label LABEL         Label for the names of the beam models, the default is the year of the observation.
+      --calibrate-cross-hands
+                            Calibrate all four correlations: flag the data, use models of the calibrators and the prior
+                            calibrations, and solve for the leakages with 3C84 or 3C147 and for the phase between the hands with
+                            3C138 or 3C286. For circular feeds up to 5 GHz.
+      --on-axis-normalization
+                            Normalize the four correlations of each baseline with its on-axis visibilities, for beams in
+                            full polarization. Needs calibrated cross hands.
 
 Calibration stage
 #################
@@ -192,8 +212,7 @@ The first step of the pipeline is to check whether the data is an ASDM or an MS 
         exports_name                  => otf-ku.exports
         report_name                   => otf-ku-report.html
         quacked_spw_selection         => 0:4~60,1:4~60,2:4~60,3:4~60,4:4~60,5:4~60,6:4~60,7:4~60
-        quacked_base_band_selection   => ['0:4~60,1:4~60,2:4~60,3:4~60', '4:4~60,5:4~60,6:4~60,7:4~60']
-        delay_spwmap                  => [0, 0, 0, 0, 4, 4, 4, 4, 0, 0]
+        base_bands                    => [[0, 1, 2, 3], [4, 5, 6, 7]]
         full_spwmap                   => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         calibration_scans             => 2,5,26,47,68,89,92,113,134,155,176,179,200,221,242,263,266,287,304
         holography_scans              => 8,12,16,20,24,29,33,37,41,45,50,54,58,62,66,71,75,79,83,87,95,99,103,107,111,116,120,124,128,132,137,141,145,149,153,158,162,166,170,174,182,186,190,194,198,203,207,211,215,219,224,228,232,236,240,245,249,253,257,261,269,273,277,281,285,290,294,298,302
@@ -210,13 +229,61 @@ The check before proceeding can be suppressed by adding the ``-y`` option to the
 
 The code will then proceed through the calibration steps:
 
-#. Delay calibration with ``gaincal(gaintype="K")``, which is done separately for each baseband.
+#. Delay calibration with ``gaincal(gaintype="K")`` for each spectral window. The pipeline then uses one delay for each antenna, polarization and baseband, the median of these solutions, so that a few spectral windows with strong interference do not spoil the delays.
 
 #. Bandpass calibration with ``bandpass``.
 
 #. Amplitude and Phase calibration with ``gaincal(calmode="AP")``.
 
 #. Application of all the previously computed calibration tables with ``applycal``.
+
+With ``--calibrate-cross-hands`` the pipeline also calibrates RL and LR, for beams in full polarization. This needs scans
+of 3C84 or 3C147, which have a low polarization below 5 GHz, and a scan of 3C138 or 3C286 with the intent ``CALIBRATE_POL_ANGLE``. The
+additional steps are:
+
+#. Before the delay calibration: flags with ``flagdata`` (also for the ``--quack-nchan`` channels at the edges, which get no calibration, and for the baselines with a level more than 3 times the median over the baselines, from a fault of the correlator or from interference; a baseline with this level in more than 10 % of the calibration scans is flagged in all scans), models of the calibrators with ``setjy``, and tables for the antenna positions, the gain curves and the ionosphere with ``gencal``.
+
+#. After the gain calibration: leakage of each channel from all scans of 3C84 and 3C147 with ``polcal(poltype="Df")``. Channels in which less than half of the antennas have a bandpass are left out, because ``polcal`` starts each channel from the solution of the previous one. Channels with a signal to noise ratio below 50, which have strong interference, get no solution and are flagged, as are antennas with a leakage above 50 %, which have no signal in one of the hands. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
+
+#. Phase between the hands with ``polcal(poltype="Xf")``, from the known polarization of 3C138 or 3C286.
+
+The tables are applied with ``parang=False``, so that the data stay in the frame of the feeds.
+
+ALMA
+----
+
+For ALMA the input is the list of the raw ASDMs of one session, separated by commas, and ``--root-name`` is necessary. The
+maps must have boresight dwells between their rows, in which all antennas observe the source, and the session must cover
+at least 30 degrees in parallactic angle, which separates the polarization of the source from the leakages. The import
+stage makes one MS from all ASDMs, with the online flags, without the autocorrelations and the edge channels
+(``--quack-nchan``), and with the phases of the water vapour radiometers. These phases get a factor for each ASDM, the one with
+the smallest scatter of the visibility phases between the dwells. The calibration always has all four correlations. It uses
+only the dwells:
+
+#. Phases with ``gaincal``, bandpass of each execution with ``bandpass``, and gains for an unpolarized source.
+
+#. Polarization of the source from these gains with ``polfromgain``, then the phase between X and Y and the polarization of the source with ``polcal(poltype="Xfparang+QU")``.
+
+#. Gains for the polarized source, leakage of each channel with ``polcal(poltype="Dflls")``, and final gains with these leakages.
+
+The holography step finds the pointing offset of each map, and the beam models have a mean for each type of antenna:
+
+.. code-block::
+
+   holography-reduction-pipeline <ASDM 1>,<ASDM 2>,<ASDM 3> --root-name <name> --on-axis-normalization --baseline-average-nearest all --products beam-model --row-width 125e6 --band B3
+
+A star map, whose cuts cross the source, has no dwells. Here the integrations of each crossing in which all antennas are less
+than 0.15 wavelengths per diameter from the source take the place of a dwell. Their phases are used, and the mean of their
+amplitudes over the map. If the correlator has written each window two times, as 64 slow channels and as a fast mean over the
+channels, the pipeline uses the fast data. The mean is made before any calibration, so a delay between X and Y makes XY and
+YX weaker, by up to 20 % at 1.8 GHz. The pipeline finds the loss of each baseline from the slow channels of the scan before
+the map and corrects it, and it flags integrations with a fault of the correlator. Some ASDMs have wrong receptor angles for
+a part of the antennas, which get the angles of the other antennas. The pointing includes the errors of the encoders. A star
+map reaches further from the centre of the beam and supports a higher radial order:
+
+.. code-block::
+
+   holography-reduction-pipeline <ASDM 1>,<ASDM 2>,... --root-name <name> --on-axis-normalization --baseline-average-nearest all --products beam-model --row-width 125e6 --max-radial-order 14 --band B6
 
 Holography processing
 ###################
@@ -226,6 +293,22 @@ After calibration the pipeline then proceeds to run AstroHACK's functions:
 #. `extract_pointing <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/extract_pointing/index.html>`_: Extract pointing data from the MS onto a ``.point.zarr`` file that is arranged in a convenient way for further processing.
 
 #. `extract_holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/extract_holog/index.html>`_: Identify moving antennas from the pointing data, then extract visibilities from the ms for these antennas and finally match the pointing data to the visibilities.
+
+#. Optionally ``beam_model`` (``--products beam-model`` or ``--products all``) fits Zernike models of the full Jones beam to the samples on the sky and writes them to an ``.arm.zarr`` store in the antenna response model schema of XRADIO. ``astrohack.beam_model`` also accepts a list of ``.holog.zarr`` files and gives the mean of the holographies. With ``--products beam-model`` the pipeline ends here.
+
+   For models in full polarization, from an S-band holography with 3C147 and a scan of 3C138 or 3C286:
+
+   .. code-block::
+
+      holography-reduction-pipeline <ASDM> --calibrate-cross-hands --on-axis-normalization --baseline-average-nearest all --products beam-model --row-width 16e6 --band S
+
+   The mean of several holographies, and models with an elevation axis:
+
+   .. code-block::
+
+      from astrohack import beam_model
+
+      beam_model(["first.holog.zarr", "second.holog.zarr"], "mean.arm.zarr", band="S", row_width=16e6, elevation_coma=1.29)
 
 #. `holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/holog/index.html>`_: Grid the visibility data onto beam images, then perform a zero padded 2D FFT of the beam images to obtain aperture images, these aperture images are then fitted with zernike polynomials to obtain a description of the macro-scale perturbations of the aperture and then finally a phase model is subtracted from the aperture to account from minor optical misalignments, such as reference pointing errors and being slightly out of focus.
 

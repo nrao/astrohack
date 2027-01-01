@@ -30,6 +30,9 @@ def extract_holog(
     data_column: str = "CORRECTED_DATA",
     time_smoothing_interval: float | int | None = None,
     pointing_interpolation_method: str = "linear",
+    settling_time: float | int = 3.0,
+    boresight_calibration: bool = True,
+    on_axis_normalization: bool = False,
     parallel: bool = False,
     overwrite: bool = False,
     append: bool = False,
@@ -89,6 +92,22 @@ def extract_holog(
     :param pointing_interpolation_method: Determines which algorithm to use to interpolate pointing in time, two \
     options are available: 'linear' (Faster but brittle) and 'gaussian' (slower but robust), default is 'linear'.
     :type pointing_interpolation_method: str, optional
+
+    :param settling_time: Time in seconds that the antennas need to settle at a raster point. The data taken in this \
+    time are not used. It has an effect only if the pointing data have one row for each raster point, with the time \
+    that the antenna stays there. Defaults to 3 s, measured with steps of 2.6 arcminutes at the VLA.
+    :type settling_time: float, optional
+
+    :param boresight_calibration: Divide the visibilities of each mapping baseline by its complex gain on the \
+    boresight (REFERENCE) dwells of the map, interpolated in time, before the baselines are averaged. Data without \
+    such dwells, such as VLA data, are not changed. Defaults to True.
+    :type boresight_calibration: bool, optional
+
+    :param on_axis_normalization: Normalize the matrix of the four correlations of each baseline with the on-axis \
+    visibilities of the same baseline, before the baselines are averaged. The result is J(0)^-1 J(l, m) of the mapping \
+    antenna. The on-axis visibilities come from the boresight dwells of the map, or from the CALIBRATE_PHASE scans of \
+    its source if it has no such dwells, interpolated in time. The cross hands must be calibrated. Defaults to False.
+    :type on_axis_normalization: bool, optional
 
     :param parallel: Boolean for whether to process in parallel, defaults to False.
     :type parallel: bool, optional

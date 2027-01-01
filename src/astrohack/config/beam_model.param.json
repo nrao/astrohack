@@ -1,0 +1,73 @@
+{
+    "beam_model":{
+        "holog_name":{
+            "type":["list", "str"],
+            "struct type": ["str"],
+            "required": true
+        },
+        "arm_name":{
+            "type":["str"],
+            "nullable": true
+        },
+        "ant":{
+            "type":["list", "str"],
+            "struct type": ["str"],
+            "nullable": false
+        },
+        "ddi":{
+            "type":["ndarray", "int", "list", "str"],
+            "struct type": ["int", "str"],
+            "nullable": false
+        },
+        "max_radial_order":{
+            "type": ["int"],
+            "nullable": false,
+            "min": 2,
+            "max": 20
+        },
+        "max_condition":{
+            "type": ["float", "int"],
+            "nullable": false,
+            "min": 1
+        },
+        "chan_group":{
+            "type": ["int"],
+            "nullable": false,
+            "min": 1
+        },
+        "row_width":{
+            "type": ["float", "int"],
+            "nullable": true,
+            "min": 0
+        },
+        "band":{
+            "type":["str"],
+            "nullable": true
+        },
+        "label":{
+            "type":["str"],
+            "nullable": true
+        },
+        "antenna_models":{
+            "type":["boolean"]
+        },
+        "elevation_coma":{
+            "type": ["float", "int"],
+            "nullable": true
+        },
+        "elevations":{
+            "type": ["list", "tuple"],
+            "struct type": ["float", "int"],
+            "nullable": false
+        },
+        "parallel":{
+            "type":["boolean"]
+        },
+        "overwrite":{
+            "type":["boolean"]
+        },
+        "append":{
+            "type":["boolean"]
+        }
+    }
+}

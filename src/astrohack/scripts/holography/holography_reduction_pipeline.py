@@ -379,40 +379,31 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
         gaintable.append(param_dict["gain_cal_name"])
         spwmap.append(param_dict["full_spwmap"])
         interp.append("")
-        every_table = range(len(gaintable))
-        steps = [({"field": f"{param_dict['holography_field']}"}, every_table)]
+        selection = {"field": f"{param_dict['holography_field']}"}
         if param_dict["calibrate_cross_hands"]:
             gaintable += solve_cross_hands(
                 param_dict, msger, calibrators, gaintable, spwmap, interp
             )
             spwmap += [param_dict["full_spwmap"]] * 2
             interp += ["", ""]
-            every_table = range(len(gaintable))
-            # The ionosphere turns the polarization of the source, not the leakages of the antennas. Its correction
-            # would turn the beams of RL and LR
-            inside_antenna = [
-                i for i in every_table if gaintable[i] != param_dict["tecim_cal_name"]
-            ]
-            steps = [
-                ({"scan": param_dict["calibration_scans"]}, every_table),
-                ({"scan": param_dict["holography_scans"]}, inside_antenna),
-            ]
-        for selection, tables in steps:
-            run_casatask(
-                "applycal",
-                {
-                    "vis": param_dict["ms_name"],
-                    **selection,
-                    "spw": param_dict["quacked_spw_selection"],
-                    "applymode": "calflag"
-                    if param_dict["calibrate_cross_hands"]
-                    else "calonly",
-                    "gaintable": [gaintable[i] for i in tables],
-                    "spwmap": [spwmap[i] for i in tables],
-                    "interp": [interp[i] for i in tables],
-                },
-                msger,
-            )
+            selection = {
+                "scan": f"{param_dict['calibration_scans']},{param_dict['holography_scans']}"
+            }
+        run_casatask(
+            "applycal",
+            {
+                "vis": param_dict["ms_name"],
+                **selection,
+                "spw": param_dict["quacked_spw_selection"],
+                "applymode": "calflag"
+                if param_dict["calibrate_cross_hands"]
+                else "calonly",
+                "gaintable": gaintable,
+                "spwmap": spwmap,
+                "interp": interp,
+            },
+            msger,
+        )
 
     return
 

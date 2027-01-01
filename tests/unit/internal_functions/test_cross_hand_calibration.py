@@ -1,6 +1,7 @@
 import sys
 import types
 from collections import defaultdict
+from datetime import datetime
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ from astrohack.utils.cross_hand_calibration import (
     linear_polarization,
     median_levels,
     outlying_baselines,
+    rotation_measure,
     solved_channels,
 )
 
@@ -59,6 +61,26 @@ def test_polarization_of_the_standards():
     ]:
         q, u = linear_polarization(name, frequency * 1e9, 2014.4)
         np.testing.assert_allclose(np.degrees(np.arctan2(u, q)) / 2, angle, atol=0.05)
+    # The ionosphere turns the angle
+    turned = linear_polarization("3C286", 2.95e9, 2014.4, rotation=2.0)
+    angle = np.arctan2(*turned[::-1]) / 2 - np.radians(31.18)
+    np.testing.assert_allclose(angle, 2 * (0.299792458 / 2.95) ** 2, atol=1e-3)
+
+
+def test_rotation_measure_of_the_ionosphere():
+    """VLA in May 2014: the field points down and to the north, 35 and 18 microtesla at a height of 450 km"""
+    position = np.array([-1601185.4, -5041977.5, 3554875.9])
+    up = position / np.linalg.norm(position)
+    north = np.array([0, 0, 1]) - up[2] * up
+    north /= np.linalg.norm(north)
+    time = datetime(2014, 5, 21)
+    found = [
+        rotation_measure(
+            1e17, np.sin(elevation) * up + np.cos(elevation) * side, position, time
+        )
+        for elevation, side in [(np.pi / 2, north), (1, north), (1, -north)]
+    ]
+    np.testing.assert_allclose(found, [0.91, 0.68, 1.16], atol=0.01)
 
 
 @pytest.mark.parametrize("unpolarized", ["3C84", "3C147"])
@@ -116,6 +138,7 @@ def test_calibrators_of_the_cross_hands(monkeypatch, unpolarized):
     )
     assert calibrators["unpolarized_scans"] == [2]
     assert calibrators["angle_scans"] == [1]
+    assert calibrators["rotation_measure"] == 0
     assert models == ["3C286_S.im"] + ["3C147_S.im"] * (unpolarized == "3C147")
 
 
@@ -166,8 +189,7 @@ def test_solved_channels():
     assert solved_channels(flags, times, 4) == ""
 
 
-def test_tables_of_the_cross_hand_calibration(monkeypatch):
-    """Channels without a bandpass are flagged, and the ionosphere is not applied to the mapping scans"""
+def test_channels_without_a_bandpass_solution_are_flagged(monkeypatch):
     calls = []
 
     def record(task, parameters, *args, **kwargs):
@@ -197,24 +219,17 @@ def test_tables_of_the_cross_hand_calibration(monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "prepare_cross_hand_calibration",
-        lambda *_: (["antpos", "gceff", "tecim"], calibrators),
+        lambda *_: (["antpos", "gceff"], calibrators),
     )
     parameters = defaultdict(
         str,
         calibrate_cross_hands=True,
         full_spwmap=[0],
         bandpass_cal_name="bandpass",
-        tecim_cal_name="tecim",
     )
     pipeline.run_casa_calibration(parameters, None)
     after = [(task, p) for task, p in calls if "bandpass" in p.get("gaintable", [])]
-    assert [task for task, _ in after] == [
-        "gaincal",
-        "polcal",
-        "polcal",
-        *["applycal"] * 2,
-    ]
-    assert ["tecim" in p["gaintable"] for _, p in after] == [True] * 4 + [False]
+    assert [task for task, _ in after] == ["gaincal", "polcal", "polcal", "applycal"]
     for _, p in after:
         assert len(p["gaintable"]) == len(p["spwmap"]) == len(p["interp"])
         flagged = [

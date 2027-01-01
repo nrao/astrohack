@@ -3,8 +3,10 @@
 import re
 import warnings
 from collections import Counter
+from datetime import datetime, timedelta
 
 import numpy as np
+import ppigrf
 import toolviper.utils.logger as logger
 
 from astrohack.utils.pipeline_support import MessageBoard, run_casatask
@@ -96,6 +98,46 @@ _ANGLE = {
     "3C286": (50, [26.1, 17.1, -16.1, 5.75]),
 }
 
+# Height of the electrons [m] in the maps of the ionosphere
+IONOSPHERE_HEIGHT = 450e3
+
+
+def rotation_measure(tec, source, position, time):
+    """Rotation measure of the ionosphere towards a source
+
+    CASA has a table for this (caltype tecim), but the field of EarthMagneticMachine in casacore has a wrong sign in one
+    of its terms, and CASA divides the vertical electron content by the sine of the elevation at the antenna, not at the
+    ionosphere.
+
+    Args:
+        tec (float): vertical electron content [1/m^2] where the line of sight crosses the ionosphere
+        source (numpy.ndarray): unit vector to the source, ITRF
+        position (numpy.ndarray): position of the antenna [m], ITRF
+        time (datetime.datetime): time of the observation
+
+    Returns:
+        float: rotation measure [rad/m^2]
+    """
+    radius = np.linalg.norm(position) + IONOSPHERE_HEIGHT
+    along = position @ source
+    crossing = position + source * (
+        np.sqrt(along**2 + radius**2 - position @ position) - along
+    )
+    up = crossing / radius
+    colatitude, longitude = np.arccos(up[2]), np.arctan2(up[1], up[0])
+    south = np.array(
+        [np.cos(longitude) * up[2], np.sin(longitude) * up[2], -np.sin(colatitude)]
+    )
+    east = np.array([-np.sin(longitude), np.cos(longitude), 0])
+    field = [
+        component.item()
+        for component in ppigrf.igrf_gc(
+            radius / 1e3, np.degrees(colatitude), np.degrees(longitude), time
+        )
+    ]
+    towards_antenna = -(np.array([up, south, east]) @ source) @ field * 1e-9
+    return 2.631e-13 * tec / (up @ source) * towards_antenna
+
 
 def identify_standard(direction):
     """Name of the calibrator at a J2000 direction (right ascension, declination) [rad], None if there is none"""
@@ -107,8 +149,11 @@ def identify_standard(direction):
     return None
 
 
-def linear_polarization(name, frequency, year):
-    """Q/I and U/I of a calibrator at a frequency [Hz], from the measurement closest in time"""
+def linear_polarization(name, frequency, year, rotation=0.0):
+    """Q/I and U/I of a calibrator at a frequency [Hz], from the measurement closest in time
+
+    The rotation measure [rad/m^2] of the ionosphere turns the angle.
+    """
     epochs = _POLARIZATION[name]
     table = np.array(epochs[min(epochs, key=lambda epoch: abs(epoch - year))]).T
     frequency = frequency / 1e9
@@ -116,7 +161,9 @@ def linear_polarization(name, frequency, year):
     limit, coefficients = _ANGLE[name]
     if 1 <= frequency <= limit:
         angle = np.polynomial.Polynomial(coefficients)(np.log10(frequency))
-    q_plus_iu = fraction / 100 * np.exp(2j * np.radians(angle))
+    wavelength = 0.299792458 / frequency
+    angle = np.radians(angle) + rotation * wavelength**2
+    q_plus_iu = fraction / 100 * np.exp(2j * angle)
     return q_plus_iu.real, q_plus_iu.imag
 
 
@@ -314,6 +361,77 @@ def _fetch_calibrators(param_dict):
     return calibrators
 
 
+def _angle_scan_rotation_measure(param_dict, msger, scans):
+    """Mean rotation measure of the ionosphere in the scans of the angle calibrator, from the maps of its electrons"""
+    try:
+        from casatasks.private import tec_maps
+
+        tec_image = tec_maps.create(param_dict["ms_name"])[0]
+    except Exception as error:
+        logger.warning(f"No maps of the ionosphere: {error}")
+        return 0.0
+    import casatools
+
+    name = param_dict["tecim_cal_name"]
+    run_casatask(
+        "gencal",
+        {
+            "vis": param_dict["ms_name"],
+            "caltable": name,
+            "caltype": "tecim",
+            "infile": tec_image,
+        },
+        msger,
+        intended_output=name,
+        overwrite=param_dict["overwrite"],
+    )
+    table, msmd = casatools.table(), casatools.msmetadata()
+    measures, quanta = casatools.measures(), casatools.quanta()
+    msmd.open(param_dict["ms_name"])
+    table.open(name)
+    antenna = msmd.antennaposition(0)
+    measures.doframe(antenna)
+    itrf = measures.measure(antenna, "ITRF")
+    position = _unit_vector(itrf) * itrf["m2"]["value"]
+    rotations = []
+    for scan in scans:
+        time = float(np.mean(msmd.timesforscan(scan)))
+        measures.doframe(measures.epoch("UTC", quanta.quantity(time, "s")))
+        center = msmd.phasecenter(int(msmd.fieldsforscan(scan)[0]))
+        elevation = measures.measure(center, "AZEL")["m1"]["value"]
+        rows = table.query(f"SCAN_NUMBER=={scan}")
+        tec = np.median(rows.getcol("FPARAM")[~rows.getcol("FLAG")])
+        rows.close()
+        rotations.append(
+            rotation_measure(
+                tec * np.sin(elevation),
+                _unit_vector(measures.measure(center, "ITRF")),
+                position,
+                datetime(1858, 11, 17) + timedelta(seconds=time),
+            )
+        )
+    table.close()
+    msmd.done()
+    logger.info(
+        "Rotation measure of the ionosphere in the scans of the angle calibrator [rad/m^2]: "
+        + ", ".join(
+            f"{scan}: {r:.2f}" for scan, r in zip(scans, rotations, strict=True)
+        )
+    )
+    return float(np.mean(rotations))
+
+
+def _unit_vector(measure):
+    longitude, latitude = (measure[key]["value"] for key in ("m0", "m1"))
+    return np.array(
+        [
+            np.cos(latitude) * np.cos(longitude),
+            np.cos(latitude) * np.sin(longitude),
+            np.sin(latitude),
+        ]
+    )
+
+
 def prepare_cross_hand_calibration(param_dict: dict, msger: MessageBoard):
     """Flag the data, make the tables for the prior calibration and set the models of the calibrators
 
@@ -380,27 +498,9 @@ def prepare_cross_hand_calibration(param_dict: dict, msger: MessageBoard):
         )
         gaintable.append(name)
 
-    try:
-        from casatasks.private import tec_maps
-
-        tec_image = tec_maps.create(ms_name)[0]
-    except Exception as error:
-        logger.warning(f"No maps of the ionosphere: {error}")
-    else:
-        name = param_dict["tecim_cal_name"]
-        run_casatask(
-            "gencal",
-            {
-                "vis": ms_name,
-                "caltable": name,
-                "caltype": "tecim",
-                "infile": tec_image,
-            },
-            msger,
-            intended_output=name,
-            overwrite=param_dict["overwrite"],
-        )
-        gaintable.append(name)
+    calibrators["rotation_measure"] = _angle_scan_rotation_measure(
+        param_dict, msger, calibrators["angle_scans"]
+    )
     return gaintable, calibrators
 
 
@@ -488,7 +588,12 @@ def solve_cross_hands(
     for field, name in calibrators["field_names"].items():
         if name in _POLARIZATION:
             for spw, frequency in calibrators["frequencies"].items():
-                q, u = linear_polarization(name, frequency, calibrators["year"])
+                q, u = linear_polarization(
+                    name,
+                    frequency,
+                    calibrators["year"],
+                    calibrators["rotation_measure"],
+                )
                 run_casatask(
                     "setjy",
                     {

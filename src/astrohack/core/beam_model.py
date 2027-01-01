@@ -27,9 +27,10 @@ COMA_ALONG_ELEVATION = 7  # OSA/ANSI index
 
 METHOD = (
     "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
-    "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels. The frequency is "
-    "the weighted mean of the data. Each antenna has one pointing offset for all windows, which puts the mean of the "
-    "centres of the parallel hands at l = m = 0. "
+    "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels, averaged over "
+    "the motion of the beam during each time sample. The frequency is "
+    "the weighted mean of the data. Each map of an antenna has one pointing offset for all windows, which puts the mean "
+    "of the centres of the parallel hands at l = m = 0. "
     "Then C_j := (pi C_0)^-1 C_j."
 )
 ORDER_RULE = (
@@ -59,7 +60,7 @@ def process_beam_model_chunk(beam_model_params):
         beam_model_params: Parameter dictionary of the chunk
 
     Returns:
-        Dictionary with the name of the antenna, its pointing offset, the radius of its samples and the frequency and
+        Dictionary with the name of the antenna, the pointing offset of each map, the radius of its samples and the frequency and
         normal equations of each frequency row, or None if no DDI has usable data
     """
     ant_key = beam_model_params["this_ant"]
@@ -77,39 +78,55 @@ def process_beam_model_chunk(beam_model_params):
     general = next(iter(ant_xdt[ddi_keys[0]].children.values())).attrs["summary"][
         "general"
     ]
-    diameter = get_proper_telescope(
-        general["telescope name"], general["antenna name"]
-    ).diameter
-    windows = {
-        key: _read_window(ant_xdt[key], beam_model_params["chan_group"])
-        for key in ddi_keys
-    }
+    telescope = get_proper_telescope(general["telescope name"], general["antenna name"])
+    diameter = telescope.diameter
+    chan_group = beam_model_params["chan_group"]
     order = beam_model_params["max_radial_order"]
-    centre = _find_centre(windows.values(), diameter, order, max_condition)
-    if centre is None:
-        logger.warning(
-            f"{create_dataset_label(ant_key, None)} has no usable beam, skipping it"
+    centres = {}
+    for map_key in sorted({name for key in ddi_keys for name in ant_xdt[key].children}):
+        centre = _find_centre(
+            [
+                _read_window(ant_xdt[key], chan_group, {map_key: 0.0})
+                for key in ddi_keys
+                if map_key in ant_xdt[key].children
+            ],
+            diameter,
+            order,
+            max_condition,
         )
+        if centre is None:
+            logger.warning(
+                f"{create_dataset_label(ant_key, None)} has no usable beam in {map_key}, skipping it"
+            )
+        else:
+            centres[map_key] = centre
+    windows = {
+        key: _read_window(ant_xdt[key], chan_group, centres)
+        for key in ddi_keys
+        if centres.keys() & ant_xdt[key].children.keys()
+    }
+    if len(windows) == 0:
         return None
 
-    lm = np.concatenate([window["lm"] for window in windows.values()]) - centre
+    lm = np.concatenate([window["lm"] for window in windows.values()])
     low, high = np.percentile(lm, [1, 99], axis=0)
     return {
         "antenna": general["antenna name"],
         "telescope": general["telescope name"],
+        "antenna type": telescope.name,
         "start time": general["start time"],
         "source": general["source"],
         "elevation": general["az el info"]["center"][1],
         "diameter": diameter,
         "pol": next(iter(windows.values()))["pol"],
-        "centre": centre,
+        "centres": list(centres.values()),
         "radius": float(min(*-low, *high)),
         "row width": beam_model_params["row_width"]
         or max(window["width"] for window in windows.values()),
         "fits": {
             (key, i_row): (
                 _mean_frequency(row["freq"], row["weight"]),
-                _normal_equations(row, centre, diameter, order),
+                _normal_equations(row, np.zeros(2), diameter, order),
             )
             for key, window in windows.items()
             for i_row, row in _frequency_rows(window, beam_model_params["row_width"])
@@ -117,10 +134,14 @@ def process_beam_model_chunk(beam_model_params):
     }
 
 
-def _read_window(ddi_xdt, chan_group):
-    """Samples of all maps of one DDI, averaged over groups of channels"""
-    lm, vis, weight, chan_weight = [], [], [], 0.0
-    for map_xdt in ddi_xdt.children.values():
+def _read_window(ddi_xdt, chan_group, centres=None):
+    """Samples of the maps of one DDI, averaged over groups of channels. With centres, the pointing offset of each map, the
+    maps without one are left out"""
+    if centres is None:
+        centres = dict.fromkeys(ddi_xdt.children, 0.0)
+    lm, motion, vis, weight, chan_weight = [], [], [], [], 0.0
+    for map_key in sorted(centres.keys() & ddi_xdt.children.keys()):
+        map_xdt = ddi_xdt[map_key]
         pol = (
             ["RR", "RL", "LR", "LL"]
             if "RR" in map_xdt.pol.values
@@ -134,7 +155,12 @@ def _read_window(ddi_xdt, chan_group):
         first = np.arange(0, map_weight.shape[1], chan_group)
         group_weight = np.add.reduceat(map_weight, first, axis=1)
         group_vis = np.add.reduceat(map_weight * map_vis, first, axis=1)
-        lm.append(map_xds.DIRECTIONAL_COSINES.values)
+        lm.append(map_xds.DIRECTIONAL_COSINES.values - centres[map_key])
+        motion.append(
+            map_xds.BEAM_MOTION.values
+            if "BEAM_MOTION" in map_xds
+            else np.zeros_like(lm[-1])
+        )
         vis.append(group_vis / np.where(group_weight > 0, group_weight, 1.0))
         weight.append(group_weight)
         chan_weight += map_weight.sum(axis=(0, 2))
@@ -142,6 +168,7 @@ def _read_window(ddi_xdt, chan_group):
     return {
         "pol": pol,
         "lm": np.concatenate(lm),
+        "motion": np.concatenate(motion),
         "vis": np.concatenate(vis),
         "weight": np.concatenate(weight),
         "freq": np.array(
@@ -183,15 +210,18 @@ def _frequency_rows(window, row_width):
 def _normal_equations(window, centre, diameter, order):
     equations = ZernikeNormalEquations(order)
     for i_chan, freq in enumerate(window["freq"]):
-        directions = (window["lm"] - centre) * freq * diameter / clight
+        scale = freq * diameter / clight
         equations.add(
-            *directions.T, window["vis"][:, i_chan], window["weight"][:, i_chan]
+            *((window["lm"] - centre) * scale).T,
+            window["vis"][:, i_chan],
+            window["weight"][:, i_chan],
+            window["motion"] * scale,
         )
     return equations
 
 
 def _find_centre(windows, diameter, max_order, max_condition, max_iterations=10):
-    """Pointing offset of an antenna in radians: the median over its DDIs of the mean centre of the parallel hands"""
+    """Pointing offset of a map in radians: the median over its DDIs of the mean centre of the parallel hands"""
     centre = np.zeros(2)
     for _ in range(max_iterations):
         steps = []
@@ -339,7 +369,7 @@ def create_beam_models(holography_fits, beam_model_params, creator):
         creator: Name and version of the software
 
     Returns:
-        Dictionary of antenna response model datasets by node name, the mean model first
+        Dictionary of antenna response model datasets by node name, first the mean model of each type of antenna
     """
     max_condition = beam_model_params["max_condition"]
     n_term = n_zernike_terms(beam_model_params["max_radial_order"])
@@ -357,23 +387,34 @@ def create_beam_models(holography_fits, beam_model_params, creator):
         [fit for fit in fits if any(fit["antenna"] in row["antennas"] for row in rows)]
         for fits, rows in zip(holography_fits, holography_rows, strict=True)
     ]
-    mean_rows, antenna_rows = [], {}
+    antenna_types = {
+        fit["antenna"]: fit["antenna type"] for fits in holography_fits for fit in fits
+    }
+    mean_rows, antenna_rows = {}, {}
     for row in _merge_rows(holography_rows, row_width):
-        values, errors = (
-            np.array(part) for part in zip(*row["antennas"].values(), strict=True)
-        )
-        n_ant = len(values)
-        deviation = np.abs(values - values.mean(axis=0)) ** 2
         common = {"frequency": row["frequency"], "order": row["order"]}
-        mean_rows.append(
-            common
-            | {
-                "antennas": list(row["antennas"]),
-                COEFFICIENTS: values.mean(axis=0),
-                STANDARD_ERROR: np.sqrt(np.sum(errors**2, axis=0)) / n_ant,
-                ANTENNA_SCATTER: np.sqrt(deviation.sum(axis=0) / max(n_ant - 1, 1)),
+        for antenna_type in sorted(set(antenna_types.values())):
+            of_type = {
+                ant: fit
+                for ant, fit in row["antennas"].items()
+                if antenna_types[ant] == antenna_type
             }
-        )
+            if not of_type:
+                continue
+            values, errors = (
+                np.array(part) for part in zip(*of_type.values(), strict=True)
+            )
+            n_ant = len(values)
+            deviation = np.abs(values - values.mean(axis=0)) ** 2
+            mean_rows.setdefault(antenna_type, []).append(
+                common
+                | {
+                    "antennas": list(of_type),
+                    COEFFICIENTS: values.mean(axis=0),
+                    STANDARD_ERROR: np.sqrt(np.sum(errors**2, axis=0)) / n_ant,
+                    ANTENNA_SCATTER: np.sqrt(deviation.sum(axis=0) / max(n_ant - 1, 1)),
+                }
+            )
         for ant, (value, error) in row["antennas"].items():
             antenna_rows.setdefault(ant, []).append(
                 common | {COEFFICIENTS: value, STANDARD_ERROR: error}
@@ -390,11 +431,16 @@ def create_beam_models(holography_fits, beam_model_params, creator):
     )
     arguments = (holography_fits, band, label, elevations, beam_model_params, creator)
     antennas = sorted(antenna_rows)
-    models = {
-        f"{prefix}_mean": _create_dataset(
-            mean_rows, antennas, f"Mean over {len(antennas)} antennas", *arguments
+    models = {}
+    for antenna_type, rows in mean_rows.items():
+        name, kind = f"{prefix}_mean", ""
+        if len(mean_rows) > 1:
+            kind = antenna_type.split()[-1] + " "
+            name = f"{prefix}_{kind.strip().lower()}_mean"
+        of_type = [ant for ant in antennas if antenna_types[ant] == antenna_type]
+        models[name] = _create_dataset(
+            rows, of_type, f"Mean over {len(of_type)} {kind}antennas", *arguments
         )
-    }
     if beam_model_params["antenna_models"]:
         for ant in antennas:
             models[f"{prefix}_{ant}"] = _create_dataset(
@@ -462,7 +508,7 @@ def _create_dataset(
                 "start_time_mjd": float(fits[0]["start time"]),
                 "elevation_deg": float(np.degrees(fits[0]["elevation"])),
                 "pointing_offset_arcmin": {
-                    fit["antenna"]: np.degrees(60 * fit["centre"]).tolist()
+                    fit["antenna"]: np.degrees(60 * np.array(fit["centres"])).tolist()
                     for fit in fits
                 },
             }

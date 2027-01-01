@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from astrohack.utils.on_axis_normalization import normalize_on_axis
+from astrohack.utils.on_axis_normalization import normalize_on_axis, number_dwells
 
 MAP_ANTS = (0, 3, 4)
 REF_ANTS = ((1, 2),) * 3
@@ -54,7 +54,7 @@ def observation():
     beam = {ant: _random_matrix(rng, 0.3, MAP_TIMES.size) for ant in MAP_ANTS}
     dwells = _observe(DWELL_TIMES, change, source)
     dwells["weight"] = np.ones(dwells["vis"].shape)
-    dwells["scan"] = np.where(dwells["time"] < 50, 1, 3)
+    dwells["dwell"] = np.where(dwells["time"] < 50, 1, 3)
     return beam, dwells, _observe(MAP_TIMES, change, source, beam)
 
 
@@ -109,3 +109,12 @@ def test_all_correlations_are_needed(observation):
     _, dwells, rows = observation
     with pytest.raises(RuntimeError, match="all four correlations"):
         _normalize(dwells, rows, pol=["RR", "LL"])
+
+
+def test_dwells_end_where_the_antennas_map():
+    time = np.concatenate([start + 0.1 * np.arange(5) for start in (0, 1.2, 2.4)])
+    order = np.random.default_rng(3).permutation(time.size)
+    np.testing.assert_array_equal(
+        number_dwells(time[order]), np.repeat([0, 1, 2], 5)[order]
+    )
+    np.testing.assert_array_equal(number_dwells(np.zeros(3)), 0)

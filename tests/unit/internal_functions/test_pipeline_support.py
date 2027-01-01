@@ -26,6 +26,9 @@ class _Metadata:
     def done(self):
         pass
 
+    def observatorynames(self):
+        return ["EVLA"]
+
     def scansforintent(self, intent):
         if "POL" in intent:
             return np.array([1, 4])

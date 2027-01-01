@@ -289,7 +289,12 @@ def process_extract_holog_chunk(
 
     ctb.close()
     boresight_state_ids = inp_data_dict["boresight_state_ids"]
-    if extract_holog_params["boresight_calibration"] and boresight_state_ids:
+    on_axis_normalization = extract_holog_params["on_axis_normalization"]
+    if (
+        extract_holog_params["boresight_calibration"]
+        and boresight_state_ids
+        and not on_axis_normalization
+    ):
         vis_data = _apply_boresight_calibration(
             table_obj,
             data_column,
@@ -307,7 +312,7 @@ def process_extract_holog_chunk(
         )
     table_obj.close()
 
-    if extract_holog_params["on_axis_normalization"]:
+    if on_axis_normalization:
         dwells = read_on_axis_dwells(
             ms_name,
             data_column,
@@ -315,6 +320,8 @@ def process_extract_holog_chunk(
             field_ids[0],
             map_ant_tuple,
             sorted(set().union(*ref_ant_per_map_ant_tuple)),
+            scans,
+            boresight_state_ids,
         )
         vis_data, flag = normalize_on_axis(
             vis_data,
@@ -866,6 +873,11 @@ def _create_holog_file(
                 dims=["time", "lm"],
             )
 
+            xds["BEAM_MOTION"] = xr.DataArray(
+                pnt_xds["BEAM_MOTION"].values[valid_data, ...],
+                dims=["time", "lm"],
+            )
+
             xds.attrs["parallactic_samples"] = parallactic_samples
             xds.attrs["time_smoothing_interval"] = time_interval
             xds.attrs["scan_time_ranges"] = scan_time_ranges
@@ -917,6 +929,9 @@ def _extract_pointing_chunk(
     integration_times = np.unique(time_vis_row)
     first = np.searchsorted(integration_times, sample_starts)
     n_integrations = np.diff(first, append=integration_times.size)
+    integration = (
+        np.median(np.diff(integration_times)) if integration_times.size > 1 else 0.0
+    )
     for antenna in map_ant_ids:
         pnt_xds = pnt_ant_dict[antenna]
         y_data = []
@@ -945,9 +960,43 @@ def _extract_pointing_chunk(
         for i_key, key in enumerate(keys):
             new_pnt_xds[key] = xr.DataArray(resample_pnt[i_key], dims=("time", "az_el"))
 
+        new_pnt_xds["BEAM_MOTION"] = (
+            ("time", "az_el"),
+            np.zeros((first.size, 2))
+            if "INTERVAL" in pnt_xds
+            else _motion_during_samples(
+                sample_starts - integration / 2,
+                n_integrations * integration,
+                pnt_time,
+                pnt_xds["DIRECTIONAL_COSINES"].values,
+            ),
+        )
+
         new_pnt_xds.attrs = pnt_xds.attrs
         pnt_map_dict[antenna] = new_pnt_xds
     return pnt_map_dict
+
+
+def _motion_during_samples(start, duration, pnt_time, lm):
+    """Change of the directional cosines from the start to the end of each time sample
+
+    Args:
+        start (numpy.ndarray): start of each sample
+        duration (numpy.ndarray): length of each sample
+        pnt_time (numpy.ndarray): times of the pointing data
+        lm (numpy.ndarray): directional cosines of the pointing data [time, lm]
+
+    Returns:
+        numpy.ndarray: change of the directional cosines [sample, lm]
+    """
+    return np.stack(
+        [
+            np.interp(start + duration, pnt_time, cosine)
+            - np.interp(start, pnt_time, cosine)
+            for cosine in lm.T
+        ],
+        axis=1,
+    )
 
 
 def _drop_moving_time_samples(

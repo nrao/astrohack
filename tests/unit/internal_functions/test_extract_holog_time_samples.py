@@ -140,7 +140,8 @@ def _extract_three_scans(monkeypatch, time_smoothing_interval=None):
 def test_visibilities_and_pointing_have_the_time_of_their_sample(
     monkeypatch, n_per_sample
 ):
-    """A time sample holds the integrations of one scan, and its time and its pointing are their means."""
+    """A time sample holds the integrations of one scan, its time and its pointing are their means, and its motion is
+    the change of the pointing in its integrations of 1 s"""
     xds = _extract_three_scans(monkeypatch, n_per_sample)
     time = xds.time.values - START
     np.testing.assert_allclose(xds.VIS[:, 0, 0], time, rtol=0, atol=1e-5)
@@ -149,6 +150,9 @@ def test_visibilities_and_pointing_have_the_time_of_their_sample(
     )
     assert time.size == 3 * np.ceil(N_INTEGRATIONS / (n_per_sample or 1))
     assert np.all(xds.WEIGHT.sum("time") == 3 * N_INTEGRATIONS)
+    np.testing.assert_allclose(
+        xds.BEAM_MOTION[:, 0] / RATE, xds.WEIGHT[:, 0, 0], rtol=0, atol=1e-5
+    )
 
 
 def test_parallactic_angles_are_those_of_the_source(monkeypatch):

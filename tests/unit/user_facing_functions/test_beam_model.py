@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -5,6 +7,7 @@ import zarr
 
 from astrohack import __version__
 from astrohack.beam_model import beam_model
+from astrohack.core import beam_model as core_beam_model
 from astrohack.utils.constants import clight
 from astrohack.utils.zernike_beam import (
     n_zernike_terms,
@@ -39,8 +42,9 @@ def _true_beam():
     return beam
 
 
-def _write_holog(path, beam, noise, reach, half_raster=()):
-    """Raster of samples of the beam, multiplied from the left with an on-axis Jones matrix of each antenna"""
+def _write_holog(path, beam, noise, reach, half_raster=(), motion=0.0):
+    """Raster of samples of the beam, multiplied from the left with an on-axis Jones matrix of each antenna, whose
+    direction l changes by motion during each sample"""
     rng = np.random.default_rng(2)
     axis = np.linspace(-reach, reach, 33)
     lm = np.stack([a.ravel() for a in np.meshgrid(axis, axis)], axis=1)
@@ -53,8 +57,22 @@ def _write_holog(path, beam, noise, reach, half_raster=()):
             chan = frequency + 2.0e6 * np.arange(4)
             vis = np.empty((lm.shape[0], chan.size, 4), dtype=complex)
             for i_chan, freq in enumerate(chan):
-                directions = (lm - offset) * freq * DIAMETER / clight
-                jones = zernike_beam_terms(beam.shape[1], *directions.T) @ beam.T
+                jones = np.mean(
+                    [
+                        zernike_beam_terms(
+                            beam.shape[1],
+                            *(
+                                (lm + [step * motion, 0] - offset)
+                                * freq
+                                * DIAMETER
+                                / clight
+                            ).T,
+                        )
+                        @ beam.T
+                        for step in (np.linspace(-0.475, 0.475, 20) if motion else [0])
+                    ],
+                    axis=0,
+                )
                 vis[:, i_chan] = (on_axis @ jones.reshape(-1, 2, 2)).reshape(-1, 4)
             vis += noise * (
                 rng.normal(size=vis.shape) + 1j * rng.normal(size=vis.shape)
@@ -71,6 +89,7 @@ def _write_holog(path, beam, noise, reach, half_raster=()):
                     "VIS": (("time", "chan", "pol"), vis),
                     "WEIGHT": (("time", "chan", "pol"), np.ones(vis.shape)),
                     "DIRECTIONAL_COSINES": (("time", "lm"), lm),
+                    "BEAM_MOTION": (("time", "lm"), np.full(lm.shape, [motion, 0])),
                 },
                 coords={"time": np.arange(len(lm)), "chan": chan, "pol": POL},
                 attrs={"summary": {"general": general}},
@@ -120,7 +139,7 @@ def test_beam_model_returns_the_input_beam(tmp_path):
     centres = provenance["holographies"][0]["pointing_offset_arcmin"]
     for ant, offset in OFFSETS.items():
         found = np.radians(np.array(centres[ant.removeprefix("ant_")]) / 60)
-        np.testing.assert_allclose(found, offset, atol=1.0e-5)
+        np.testing.assert_allclose(found, [offset], atol=1.0e-5)
 
     with pytest.raises(ValueError, match="already has"):
         beam_model(
@@ -137,6 +156,62 @@ def test_beam_model_returns_the_input_beam(tmp_path):
     )
     assert len(both.children) == 4
     assert both.attrs["default_node"] == "evla_s_holography_2015_mean"
+
+
+def test_pointing_offset_of_each_map(tmp_path, monkeypatch):
+    beam, offsets, nodes = (
+        _true_beam(),
+        {"ant_ea01": [[6.0e-4, 0], [-9.0e-4, 3.0e-4]]},
+        {},
+    )
+    for i_map in range(2):
+        path = str(tmp_path / f"map_{i_map}.holog.zarr")
+        with monkeypatch.context() as patch:
+            patch.setitem(
+                globals(), "OFFSETS", {"ant_ea01": offsets["ant_ea01"][i_map]}
+            )
+            _write_holog(path, beam, noise=1.0e-5, reach=0.022)
+        holog_xdt = xr.open_datatree(path, engine="zarr").load()
+        for ddi in FREQUENCIES:
+            nodes[f"/ant_ea01/{ddi}/map_{i_map}"] = holog_xdt[
+                f"ant_ea01/{ddi}/map_0"
+            ].to_dataset()
+    both = xr.DataTree.from_dict(nodes)
+    both.attrs = holog_xdt.attrs
+    holog = str(tmp_path / "both.holog.zarr")
+    both.to_zarr(holog, zarr_format=3)
+
+    model_xds = beam_model(holog, max_radial_order=ORDER, label="maps")[
+        "evla_holography_maps_mean"
+    ].dataset
+    assert max(_beam_error(model_xds, beam, i) for i in range(2)) < 3.0e-4
+    provenance = model_xds.attrs["provenance"]
+    found = provenance["holographies"][0]["pointing_offset_arcmin"]["ea01"]
+    np.testing.assert_allclose(
+        np.radians(np.array(found) / 60), offsets["ant_ea01"], atol=1.0e-6
+    )
+
+
+def test_motion_during_the_samples(tmp_path):
+    """An on-the-fly raster that moves by 0.3 lambda / D in each sample"""
+    beam = _true_beam()
+    holog = str(tmp_path / "fast.holog.zarr")
+    motion = 0.3 * clight / FREQUENCIES["ddi_1"] / DIAMETER
+    _write_holog(holog, beam, noise=1.0e-5, reach=0.022, motion=motion)
+
+    model_xds = beam_model(holog, max_radial_order=ORDER, label="fast")[
+        "evla_holography_fast_mean"
+    ].dataset
+    assert _beam_error(model_xds, beam, 1) < 3.0e-4
+
+    static = str(tmp_path / "static.holog.zarr")
+    xr.open_datatree(holog, engine="zarr").map_over_datasets(
+        lambda xds: xds.drop_vars("BEAM_MOTION", errors="ignore")
+    ).to_zarr(static, zarr_format=3)
+    model_xds = beam_model(static, max_radial_order=ORDER, label="static")[
+        "evla_holography_static_mean"
+    ].dataset
+    assert _beam_error(model_xds, beam, 1) > 5.0e-3
 
 
 def test_high_order_beam_is_centred(tmp_path):
@@ -275,9 +350,32 @@ def test_mean_of_two_holographies(tmp_path, monkeypatch):
     offsets = [h["pointing_offset_arcmin"]["ea01"] for h in provenance["holographies"]]
     np.testing.assert_allclose(
         np.radians(np.array(offsets) / 60),
-        [[2.0e-4, -1.0e-4], [-3.0e-4, 1.0e-4]],
+        [[[2.0e-4, -1.0e-4]], [[-3.0e-4, 1.0e-4]]],
         atol=1.0e-5,
     )
+
+
+def test_mean_of_each_antenna_type(tmp_path, monkeypatch):
+    names = {"VLA": "ea01", "ALMA DV": "ea02"}
+    monkeypatch.setattr(
+        core_beam_model,
+        "get_proper_telescope",
+        lambda _, ant: SimpleNamespace(
+            diameter=DIAMETER, name={ant: kind for kind, ant in names.items()}[ant]
+        ),
+    )
+    holog = str(tmp_path / "types.holog.zarr")
+    _write_holog(holog, _true_beam(), noise=1.0e-3, reach=0.022)
+    arm_xdt = beam_model(holog, max_radial_order=ORDER, label="types")
+    for kind, name in (("vla", "ea01"), ("dv", "ea02")):
+        mean, single = (
+            arm_xdt[f"evla_holography_types_{node}"].dataset
+            for node in (f"{kind}_mean", name)
+        )
+        assert mean.attrs["antenna_names"] == [name]
+        np.testing.assert_array_equal(
+            mean.ZERNIKE_POLYNOMIAL_COEFFICIENTS, single.ZERNIKE_POLYNOMIAL_COEFFICIENTS
+        )
 
 
 def test_models_with_an_elevation_axis(tmp_path):

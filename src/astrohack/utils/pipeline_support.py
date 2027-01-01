@@ -260,6 +260,8 @@ def run_astrohack_function(
 
 def base_name_determination(param_dict: dict):
     if param_dict["root_name"] is None:
+        if "," in param_dict["filename"]:
+            raise ValueError("More than one ASDM needs a root name for the products")
         base_name = param_dict["filename"]
     else:
         base_name = param_dict["root_name"]
@@ -272,7 +274,13 @@ def base_name_determination(param_dict: dict):
 def asdm_test_and_import(
     param_dict: dict, base_name: str, msger: MessageBoard, for_holography: bool = False
 ):
-    param_dict["is_asdm"] = file_is_asdm(param_dict["filename"])
+    from astrohack.utils.alma_calibration import import_alma_executions, is_alma_asdm
+
+    asdm_names = param_dict["filename"].split(",")
+    param_dict["is_asdm"] = all(file_is_asdm(name) for name in asdm_names)
+    is_alma = for_holography and all(is_alma_asdm(name) for name in asdm_names)
+    if len(asdm_names) > 1 and not is_alma:
+        raise ValueError("Only ASDMs of ALMA holographies can be reduced together")
 
     if param_dict["is_asdm"]:
         param_dict["ms_name"] = f"{base_name}.ms"
@@ -282,6 +290,15 @@ def asdm_test_and_import(
             execute_import = True
         if execute_import:
             msger.one_liner("Input is an ASDM, importing it...")
+            if is_alma:
+                import_alma_executions(
+                    asdm_names,
+                    param_dict["ms_name"],
+                    param_dict["quack_nchan"],
+                    param_dict["ncores"],
+                    msger,
+                )
+                return param_dict
             base_param_dict = {
                 "asdm": param_dict["filename"],
                 "vis": param_dict["ms_name"],
@@ -462,7 +479,9 @@ def create_parser_with_base_options(pipeline_type: str, stage_choices: list):
     )
 
     parser.add_argument(
-        "filename", type=str, help="Path to the input dataset to process."
+        "filename",
+        type=str,
+        help="Path to the input dataset to process, or a comma separated list of the ASDMs of an ALMA holography.",
     )
 
     parser.add_argument(
@@ -791,10 +810,12 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
     # Fetch metadata from ms
     msmd = casatools.msmetadata()
     msmd.open(param_dict["ms_name"])
+    param_dict["telescope"] = msmd.observatorynames()[0]
+    is_alma = "ALMA" in param_dict["telescope"]
     cal_scans = msmd.scansforintent("*PHASE*")
     if param_dict.get("calibrate_cross_hands"):
         cal_scans = sorted({*cal_scans, *msmd.scansforintent("*POL_*")})
-    mapping_scans = msmd.scansforintent("*MAP*ON_SOURCE")
+    mapping_scans = msmd.scansforintent("*MAP*" if is_alma else "*MAP*ON_SOURCE")
     mapping_spw_list = msmd.spwsforintent("*MAP*")
     n_spw = msmd.nspw()
     mapping_times = msmd.timesforscans(mapping_scans)
@@ -840,7 +861,8 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
         param_dict["base_bands"] = base_bands
         param_dict["full_spwmap"] = list(range(n_spw))
 
-    if param_dict["refant"] is None:
+    # All antennas of ALMA observe the source between the rows of a map, their choice is a part of the calibration
+    if param_dict["refant"] is None and not is_alma:
         param_dict["refant"] = choose_reference_antennas(
             param_dict["ms_name"],
             cal_scans,

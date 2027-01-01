@@ -1,7 +1,7 @@
 Holography data reduction pipeline
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-AstroHACK provides an executable script for the reduction of holography data from the VLA, which is installed by pip somewhere in the PATH. This script has 5 main stages:
+AstroHACK provides an executable script for the reduction of holography data from the VLA, and for the beams of ALMA antennas from astronomical holography. It is installed by pip somewhere in the PATH. This script has 5 main stages:
 
 #. ASDM import to ms (if data set has not yet been imported to an MS).
 
@@ -249,6 +249,29 @@ additional steps are:
 
 The tables are applied with ``parang=False``, so that the data stay in the frame of the feeds.
 
+ALMA
+----
+
+For ALMA the input is the list of the raw ASDMs of one session, separated by commas, and ``--root-name`` is necessary. The
+maps must have boresight dwells between their rows, in which all antennas observe the source, and the session must cover
+at least 30 degrees in parallactic angle, which separates the polarization of the source from the leakages. The import
+stage makes one MS from all ASDMs, with the online flags, without the autocorrelations and the edge channels
+(``--quack-nchan``), and with the phases of the water vapour radiometers. These phases get a factor for each ASDM, the one with
+the smallest scatter of the visibility phases between the dwells. The calibration always has all four correlations. It uses
+only the dwells:
+
+#. Phases with ``gaincal``, bandpass of each execution with ``bandpass``, and gains for an unpolarized source.
+
+#. Polarization of the source from these gains with ``polfromgain``, then the phase between X and Y and the polarization of the source with ``polcal(poltype="Xfparang+QU")``.
+
+#. Gains for the polarized source, leakage of each channel with ``polcal(poltype="Dflls")``, and final gains with these leakages.
+
+The holography step finds the pointing offset of each map, and the beam models have a mean for each type of antenna:
+
+.. code-block::
+
+   holography-reduction-pipeline <ASDM 1>,<ASDM 2>,<ASDM 3> --root-name <name> --on-axis-normalization --baseline-average-nearest all --products beam-model --row-width 125e6 --band B3
+
 Holography processing
 ###################
 
@@ -258,7 +281,7 @@ After calibration the pipeline then proceeds to run AstroHACK's functions:
 
 #. `extract_holog <https://astrohack.readthedocs.io/en/stable/_api/autoapi/astrohack/extract_holog/index.html>`_: Identify moving antennas from the pointing data, then extract visibilities from the ms for these antennas and finally match the pointing data to the visibilities.
 
-#. Optionally ``beam_model`` (``--products beam-model`` or ``--products all``) fits Zernike models of the full Jones beam to the samples on the sky and writes them to an ``.arm.zarr`` store in the antenna response model schema of XRADIO. ``astrohack.beam_model`` also accepts a list of ``.holog.zarr`` files and gives the mean of the holographies. With ``--products beam-model`` the pipeline ends here. This needs a version of XRADIO with ``xradio.antenna_response_model``.
+#. Optionally ``beam_model`` (``--products beam-model`` or ``--products all``) fits Zernike models of the full Jones beam to the samples on the sky and writes them to an ``.arm.zarr`` store in the antenna response model schema of XRADIO. ``astrohack.beam_model`` also accepts a list of ``.holog.zarr`` files and gives the mean of the holographies. With ``--products beam-model`` the pipeline ends here.
 
    For models in full polarization, from an S-band holography with 3C147 and a scan of 3C138 or 3C286:
 

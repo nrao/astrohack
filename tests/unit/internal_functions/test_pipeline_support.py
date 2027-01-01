@@ -5,8 +5,10 @@ import numpy as np
 import pytest
 
 from astrohack.utils.pipeline_support import (
+    basic_holography_parser,
     fetch_ms_metadata_for_holography,
     find_scanning_antennas,
+    median_delays,
     rank_reference_antennas,
 )
 
@@ -24,6 +26,8 @@ class _Metadata:
         pass
 
     def scansforintent(self, intent):
+        if "POL" in intent:
+            return np.array([1, 4])
         return np.array([1, 5] if "PHASE" in intent else [2, 3])
 
     def spwsforintent(self, intent):
@@ -48,7 +52,8 @@ class _Metadata:
         return ["3C286", "3C147"]
 
 
-def test_base_bands_of_different_sizes(monkeypatch):
+@pytest.mark.parametrize("cross_hands, scans", [(False, "1,5"), (True, "1,4,5")])
+def test_base_bands_of_different_sizes(monkeypatch, cross_hands, scans):
     """The base bands of the 3 bit samplers can have different numbers of spectral windows"""
     casatools = types.SimpleNamespace(msmetadata=_Metadata)
     monkeypatch.setitem(sys.modules, "casatools", casatools)
@@ -57,17 +62,14 @@ def test_base_bands_of_different_sizes(monkeypatch):
         "holography_field": None,
         "quack_nchan": 4,
         "refant": "ea10",
+        "calibrate_cross_hands": cross_hands,
     }
     param_dict = fetch_ms_metadata_for_holography(param_dict, "holography")
-    assert param_dict["quacked_base_band_selection"] == [
-        "2:4~60,3:4~60,4:4~60",
-        "5:4~60,6:4~124",
-    ]
+    assert param_dict["base_bands"] == [[2, 3, 4], [5, 6]]
     assert param_dict["quacked_spw_selection"] == "2:4~60,3:4~60,4:4~60,5:4~60,6:4~124"
-    assert param_dict["delay_spwmap"] == [2, 2, 2, 2, 2, 5, 5]
     assert param_dict["full_spwmap"] == list(range(7))
     assert param_dict["refant"] == "ea10"
-    assert param_dict["calibration_scans"] == "1,5"
+    assert param_dict["calibration_scans"] == scans
 
 
 @pytest.mark.parametrize("order", [[0, 1, 2, 3, 4, 5], [5, 3, 1, 0, 2, 4]])
@@ -110,3 +112,27 @@ def test_scanning_antennas(monkeypatch):
     monkeypatch.setitem(sys.modules, "casatools", types.SimpleNamespace(table=Table))
     is_moving = find_scanning_antennas("test.ms", 4, (10.0, 20.0))
     np.testing.assert_array_equal(is_moving, [True, False, False, False])
+
+
+def test_delays_with_interference():
+    """Strong interference in two of the five windows of a base band does not change the delays"""
+    spws, _, antennas = (
+        x.ravel() for x in np.meshgrid(np.arange(2, 9), np.arange(20), [0, 1])
+    )
+    truth = np.stack([1.0 * antennas, -2.0 * antennas]) * np.where(spws < 7, 1, 3)
+    rng = np.random.default_rng(1)
+    delays = truth + rng.normal(0, 0.1, truth.shape)
+    bad = np.isin(spws, [3, 4])
+    delays[:, bad] = rng.uniform(-240, 240, (2, bad.sum()))
+    lost = (antennas == 1) & (spws > 6)
+    flags = np.stack([np.zeros(spws.size, bool), lost])
+    result = median_delays(delays, flags, spws, antennas, [[2, 3, 4, 5, 6], [7, 8]])
+    np.testing.assert_array_equal(np.isnan(result), flags)
+    np.testing.assert_allclose(result[~flags], truth[~flags], atol=0.05)
+
+
+@pytest.mark.parametrize("option, value", [("all", "all"), ("3", 3)])
+def test_number_of_baselines_to_average(option, value):
+    parser = basic_holography_parser("holography", ["calibration"])
+    arguments = parser.parse_args(["data.ms", "--baseline-average-nearest", option])
+    assert arguments.baseline_average_nearest == value

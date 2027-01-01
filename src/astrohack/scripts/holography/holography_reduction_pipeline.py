@@ -2,8 +2,6 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-import numpy as np
-
 from astrohack import (
     combine,
     extract_holog,
@@ -16,6 +14,10 @@ from astrohack import (
 )
 from astrohack.antenna.panel_fitting import PANEL_MODEL_DICT
 from astrohack.utils.constants import length_units
+from astrohack.utils.cross_hand_calibration import (
+    prepare_cross_hand_calibration,
+    solve_cross_hands,
+)
 from astrohack.utils.pipeline_support import (
     MessageBoard,
     add_basic_info_and_parameters_to_report,
@@ -26,6 +28,7 @@ from astrohack.utils.pipeline_support import (
     open_astrohack_file,
     run_astrohack_function,
     run_casatask,
+    use_median_delays,
 )
 from astrohack.utils.text import (
     add_heading_to_html,
@@ -177,6 +180,16 @@ def parse(pipeline_type: str, stages: list):
         help="Threshold on the sum of all panel screws in a panel in --screw-unit (default is %(default)s)",
     )
 
+    parser.add_argument(
+        "--calibrate-cross-hands",
+        action="store_true",
+        help=(
+            "Calibrate all four correlations: flag the data, use models of the calibrators and the prior calibrations, "
+            "and solve for the leakages with 3C84 or 3C147 and for the phase between the hands with 3C138 or 3C286. For "
+            "circular feeds up to 5 GHz."
+        ),
+    )
+
     return vars(parser.parse_args())
 
 
@@ -185,6 +198,11 @@ def param_init(pipeline_type: str, msger: MessageBoard):
         "delay_cal": ".dcal",
         "bandpass_cal": ".bcal",
         "gain_cal": ".gcal",
+        "antpos_cal": ".antpos",
+        "gceff_cal": ".gceff",
+        "tecim_cal": ".tecim",
+        "leakage_cal": ".dfcal",
+        "cross_phase_cal": ".xfcal",
         "point": ".point.zarr",
         "holog": ".holog.zarr",
         "image": ".image.zarr",
@@ -217,43 +235,36 @@ def param_init(pipeline_type: str, msger: MessageBoard):
 
 
 def run_casa_calibration(param_dict: dict, msger: MessageBoard):
-    delay_success = []
-    intended_delay_out = param_dict["delay_cal_name"]
-    overwrite_delay = param_dict["overwrite"]
-    append_delay = False
-    for base_band in param_dict["quacked_base_band_selection"]:
-        delay_success.append(
-            run_casatask(
-                "gaincal",
-                {
-                    "vis": param_dict["ms_name"],
-                    "caltable": param_dict["delay_cal_name"],
-                    "refant": param_dict["refant"],
-                    "solint": "10s",
-                    "spw": base_band,
-                    "scan": param_dict["calibration_scans"],
-                    "minblperant": 3,
-                    "gaintype": "K",
-                    "append": append_delay,
-                    "calmode": "p",
-                    "combine": "spw",
-                },
-                msger,
-                intended_output=intended_delay_out,
-                overwrite=overwrite_delay,
-            )
-        )
-        append_delay = True
-        overwrite_delay = False
-        intended_delay_out = None
-
     gaintable = []
-    spwmap = []
-    delay_ok = np.all(delay_success)
+    if param_dict["calibrate_cross_hands"]:
+        gaintable, calibrators = prepare_cross_hand_calibration(param_dict, msger)
+    spwmap = [[] for _ in gaintable]
+
+    # A window with strong interference would spoil a delay that is solved from the whole base band
+    delay_ok = run_casatask(
+        "gaincal",
+        {
+            "vis": param_dict["ms_name"],
+            "caltable": param_dict["delay_cal_name"],
+            "refant": param_dict["refant"],
+            "solint": "10s",
+            "spw": param_dict["quacked_spw_selection"],
+            "scan": param_dict["calibration_scans"],
+            "minblperant": 3,
+            "gaintype": "K",
+            "calmode": "p",
+            "gaintable": gaintable,
+            "spwmap": spwmap,
+        },
+        msger,
+        intended_output=param_dict["delay_cal_name"],
+        overwrite=param_dict["overwrite"],
+    )
 
     if delay_ok:
+        use_median_delays(param_dict["delay_cal_name"], param_dict["base_bands"])
         gaintable.append(param_dict["delay_cal_name"])
-        spwmap.append(param_dict["delay_spwmap"])
+        spwmap.append(param_dict["full_spwmap"])
         bandpass_ok = run_casatask(
             "bandpass",
             {
@@ -277,6 +288,10 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
     if bandpass_ok:
         gaintable.append(param_dict["bandpass_cal_name"])
         spwmap.append(param_dict["full_spwmap"])
+        interp = [""] * len(gaintable)
+        if param_dict["calibrate_cross_hands"]:
+            # Flag the channels without a solution, a value from the next channel is wrong on the edge of a window
+            interp[-1] = ",linearflag"
         gaincal_ok = run_casatask(
             "gaincal",
             {
@@ -291,6 +306,7 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
                 "scan": param_dict["calibration_scans"],
                 "gaintable": gaintable,
                 "spwmap": spwmap,
+                "interp": interp,
             },
             msger,
             intended_output=param_dict["gain_cal_name"],
@@ -302,15 +318,29 @@ def run_casa_calibration(param_dict: dict, msger: MessageBoard):
     if gaincal_ok:
         gaintable.append(param_dict["gain_cal_name"])
         spwmap.append(param_dict["full_spwmap"])
+        interp.append("")
+        selection = {"field": f"{param_dict['holography_field']}"}
+        if param_dict["calibrate_cross_hands"]:
+            gaintable += solve_cross_hands(
+                param_dict, msger, calibrators, gaintable, spwmap, interp
+            )
+            spwmap += [param_dict["full_spwmap"]] * 2
+            interp += ["", ""]
+            selection = {
+                "scan": f"{param_dict['calibration_scans']},{param_dict['holography_scans']}"
+            }
         run_casatask(
             "applycal",
             {
                 "vis": param_dict["ms_name"],
-                "field": f"{param_dict['holography_field']}",
+                **selection,
                 "spw": param_dict["quacked_spw_selection"],
-                "applymode": "calonly",
+                "applymode": "calflag"
+                if param_dict["calibrate_cross_hands"]
+                else "calonly",
                 "gaintable": gaintable,
                 "spwmap": spwmap,
+                "interp": interp,
             },
             msger,
         )

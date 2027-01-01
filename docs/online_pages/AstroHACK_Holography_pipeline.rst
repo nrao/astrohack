@@ -42,6 +42,7 @@ The pipeline has been written with a simple command line interface that expects 
                                          [--deviation-unit {km,mi,m,yd,ft,in,cm,mm,um,mils}] [--amplitude-colormap AMPLITUDE_COLORMAP]
                                          [--phase-like-colormap PHASE_LIKE_COLORMAP] [-u {km,mi,m,yd,ft,in,cm,mm,um,mils}]
                                          [--threshold THRESHOLD] [--combined_threshold COMBINED_THRESHOLD]
+                                         [--calibrate-cross-hands]
                                          filename [refant]
 
     Holography reduction pipeline
@@ -83,7 +84,7 @@ The pipeline has been written with a simple command line interface that expects 
       -f HOLOGRAPHY_FIELD, --holography-field HOLOGRAPHY_FIELD
                             Field Id or name containing holography data (default is to determine it from data)
       --baseline-average-nearest BASELINE_AVERAGE_NEAREST
-                            Number of baselines to average for each mapping antenna (default is 1)
+                            Number of baselines to average for each mapping antenna, or all (default is 1)
       --pointing-interpolation-method {linear,gaussian}
                             Interpolation method to use for matching pointing and visibilities, default is linear
       --grid-size GRID_SIZE
@@ -123,6 +124,10 @@ The pipeline has been written with a simple command line interface that expects 
                             Threshold above which to include panel screws in --screw-unit (default is 15.0)
       --combined_threshold COMBINED_THRESHOLD
                             Threshold on the sum of all panel screws in a panel in --screw-unit (default is 45.0)
+      --calibrate-cross-hands
+                            Calibrate all four correlations: flag the data, use models of the calibrators and the prior
+                            calibrations, and solve for the leakages with 3C84 or 3C147 and for the phase between the hands with
+                            3C138 or 3C286. For circular feeds up to 5 GHz.
 
 Calibration stage
 #################
@@ -192,8 +197,7 @@ The first step of the pipeline is to check whether the data is an ASDM or an MS 
         exports_name                  => otf-ku.exports
         report_name                   => otf-ku-report.html
         quacked_spw_selection         => 0:4~60,1:4~60,2:4~60,3:4~60,4:4~60,5:4~60,6:4~60,7:4~60
-        quacked_base_band_selection   => ['0:4~60,1:4~60,2:4~60,3:4~60', '4:4~60,5:4~60,6:4~60,7:4~60']
-        delay_spwmap                  => [0, 0, 0, 0, 4, 4, 4, 4, 0, 0]
+        base_bands                    => [[0, 1, 2, 3], [4, 5, 6, 7]]
         full_spwmap                   => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         calibration_scans             => 2,5,26,47,68,89,92,113,134,155,176,179,200,221,242,263,266,287,304
         holography_scans              => 8,12,16,20,24,29,33,37,41,45,50,54,58,62,66,71,75,79,83,87,95,99,103,107,111,116,120,124,128,132,137,141,145,149,153,158,162,166,170,174,182,186,190,194,198,203,207,211,215,219,224,228,232,236,240,245,249,253,257,261,269,273,277,281,285,290,294,298,302
@@ -210,13 +214,25 @@ The check before proceeding can be suppressed by adding the ``-y`` option to the
 
 The code will then proceed through the calibration steps:
 
-#. Delay calibration with ``gaincal(gaintype="K")``, which is done separately for each baseband.
+#. Delay calibration with ``gaincal(gaintype="K")`` for each spectral window. The pipeline then uses one delay for each antenna, polarization and baseband, the median of these solutions, so that a few spectral windows with strong interference do not spoil the delays.
 
 #. Bandpass calibration with ``bandpass``.
 
 #. Amplitude and Phase calibration with ``gaincal(calmode="AP")``.
 
 #. Application of all the previously computed calibration tables with ``applycal``.
+
+With ``--calibrate-cross-hands`` the pipeline also calibrates RL and LR, for beams in full polarization. This needs scans
+of 3C84 or 3C147, which have a low polarization below 5 GHz, and a scan of 3C138 or 3C286 with the intent ``CALIBRATE_POL_ANGLE``. The
+additional steps are:
+
+#. Before the delay calibration: flags with ``flagdata`` (also for the ``--quack-nchan`` channels at the edges, which get no calibration, and for the baselines with a level more than 3 times the median over the baselines, from a fault of the correlator or from interference; a baseline with this level in more than 10 % of the calibration scans is flagged in all scans), models of the calibrators with ``setjy``, and tables for the antenna positions, the gain curves and the ionosphere with ``gencal``.
+
+#. After the gain calibration: leakage of each channel from all scans of 3C84 and 3C147 with ``polcal(poltype="Df")``. Channels in which less than half of the antennas have a bandpass are left out, because ``polcal`` starts each channel from the solution of the previous one. Channels with a signal to noise ratio below 50, which have strong interference, get no solution and are flagged, as are antennas with a leakage above 50 %, which have no signal in one of the hands. An unpolarized source does not show a leakage that is common to all antennas, so the pipeline makes the mean over the antennas of d\ :sub:`R` - d\ :sub:`L`\ :sup:`*` zero.
+
+#. Phase between the hands with ``polcal(poltype="Xf")``, from the known polarization of 3C138 or 3C286.
+
+The tables are applied with ``parang=False``, so that the data stay in the frame of the feeds.
 
 Holography processing
 ###################

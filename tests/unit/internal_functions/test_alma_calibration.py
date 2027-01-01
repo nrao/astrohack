@@ -3,9 +3,14 @@ import pytest
 
 from astrohack.utils.alma_calibration import (
     _apply_phases,
+    average_gain_amplitudes,
     calibrate_alma,
+    find_channel_response,
+    find_faulty_integrations,
+    find_map_windows,
     find_radiometer_scale,
     is_alma_asdm,
+    mark_crossings,
 )
 from astrohack.utils.pipeline_support import MessageBoard
 
@@ -18,7 +23,7 @@ SOURCE = (np.radians(291.21), np.radians(-29.24))
 LEAKAGE = 0.02
 
 
-def _simulate(name):
+def _simulate(name, dwell=4, integration=1, intent="MAP_ANTENNA_SURFACE#REFERENCE"):
     """Boresight dwells of three executions with gains, a bandpass of each execution, a phase between the hands and
     leakages. The data column has the visibilities and the returned array [row, 2, 2] the source in the frame of the
     feeds"""
@@ -57,19 +62,19 @@ def _simulate(name):
     simulator.setlimits(shadowlimit=0.001, elevationlimit="8.0deg")
     simulator.setauto(autocorrwt=0.0)
     simulator.settimes(
-        integrationtime="1s",
+        integrationtime=f"{integration}s",
         usehourangle=True,
         referencetime=measures.epoch("UTC", "2018/10/04"),
     )
     for hour_angle in (-2.3, -0.6, 1.0):
-        for dwell in range(6):
-            start = hour_angle * 3600 + 120 * dwell
+        for i_dwell in range(6):
+            start = hour_angle * 3600 + 120 * i_dwell
             simulator.observe(
                 sourcename="J1924-2914",
                 spwname="B3",
                 starttime=f"{start}s",
-                stoptime=f"{start + 4}s",
-                state_obs_mode="MAP_ANTENNA_SURFACE#REFERENCE",
+                stoptime=f"{start + dwell}s",
+                state_obs_mode=intent,
                 project=f"execution {hour_angle}",
             )
     simulator.close()
@@ -138,9 +143,12 @@ def _parallactic_angle(time, site):
     return np.radians([angle[moment] for moment in time])
 
 
-def test_calibration_gives_the_source_in_the_frame_of_the_feeds(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dwell, integration", [(4, 1), (0.4, 0.1)])
+def test_calibration_gives_the_source_in_the_frame_of_the_feeds(
+    tmp_path, monkeypatch, dwell, integration
+):
     monkeypatch.chdir(tmp_path)
-    source = _simulate("sim.ms")
+    source = _simulate("sim.ms", dwell, integration)
     names = (
         "phase",
         "bandpass",
@@ -228,6 +236,145 @@ def test_factor_on_the_radiometer_phases(tmp_path, monkeypatch):
     table.putcol("DATA", data * np.exp(0.6j * change))
     table.close()
     assert np.isclose(find_radiometer_scale("raw.ms", "path.cal", 0), 0.6, atol=1e-3)
+
+
+def test_crossings_of_a_star_map_are_the_dwells(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _simulate("raw.ms", 20, 0.5, "MAP_ANTENNA_SURFACE#MIXED")
+    table = casatools.table()
+    table.open("raw.ms")
+    time = table.getcol("TIME")
+    table.close()
+    times = np.unique(time)
+    starts = times[np.diff(times, prepend=0) > 60]
+    cut = np.searchsorted(starts, times, side="right") - 1
+    # Antennas 0 and 1 scan through the source, 2 is parked, and the others observe the source
+    speed, parked, limit = 1e-5, 1e-3, 1.2e-5
+    along = speed * (times - starts[cut] - 9)
+    offset = np.zeros((N_ANT, 2, times.size))
+    offset[:2] = along * np.array([np.cos(cut), np.sin(cut)])
+    offset[2] = parked
+    table.open("raw.ms/POINTING", nomodify=False)
+    table.removerows(list(range(table.nrows())))
+    table.addrows(N_ANT * times.size)
+    table.putcol("ANTENNA_ID", np.repeat(np.arange(N_ANT), times.size))
+    table.putcol("TIME", np.tile(times, N_ANT))
+    values = offset.transpose(1, 0, 2).reshape(2, 1, -1)
+    if "POINTING_OFFSET" not in table.colnames():
+        table.addcols(
+            {"POINTING_OFFSET": table.getcoldesc("DIRECTION") | {"comment": ""}}
+        )
+    table.putcol("POINTING_OFFSET", values)
+    table.close()
+
+    mark_crossings("raw.ms", limit)
+    table.open("raw.ms/STATE")
+    intents = table.getcol("OBS_MODE")
+    table.close()
+    table.open("raw.ms")
+    is_dwell = np.array(["REFERENCE" in intents[i] for i in table.getcol("STATE_ID")])
+    table.close()
+    expected = (np.abs(along) < limit)[np.searchsorted(times, time)]
+    assert 0 < expected.sum() < expected.size
+    np.testing.assert_array_equal(is_dwell, expected)
+
+
+def test_loss_in_the_mean_over_the_channels():
+    rng = np.random.default_rng(6)
+    n_chan = 58
+    chan = np.linspace(-0.5, 0.5, n_chan)[:, None]
+    delay = rng.normal(0, 0.03, (2, 1, N_ANT))
+    delay[0] += 0.35  # turns, between X and Y
+    phase = rng.uniform(-np.pi, np.pi, (2, 1, N_ANT))
+    power = 1 + 0.3 * np.cos(6 * chan + rng.uniform(0, 6, (2, 1, N_ANT)))
+    gain = np.exp(1j * (phase + 2 * np.pi * delay * chan))
+    leakage = 0.03 * (
+        rng.normal(size=(2, 2, N_ANT, N_ANT))
+        + 1j * rng.normal(size=(2, 2, N_ANT, N_ANT))
+    )
+    signal = np.where(np.eye(2, dtype=bool)[..., None, None], 1, leakage)
+    vis = np.einsum("pci,qcj,pqij->pqcij", gain, gain.conj(), signal)
+    weighted = np.sqrt(power) * gain
+    mean = np.einsum("pci,qcj,pqij->pqij", weighted, weighted.conj(), signal)
+    mean /= np.sqrt(np.einsum("pci,qdj->pqij", power, power))
+    vis[:, :, :, *np.tril_indices(N_ANT)] = 0
+    for hand in range(2):
+        vis[hand, hand][:, *np.diag_indices(N_ANT)] = power[hand]
+    vis[..., 5] = vis[..., 5, :] = 0  # an antenna without data
+
+    response = find_channel_response(vis)
+    kept = np.einsum("pci,qcj->pqij", response, response.conj())
+    assert np.isnan(kept[..., 5]).all()
+    used = np.delete(np.arange(N_ANT), 5)
+    kept, mean, signal = (x[:, :, used][..., used] for x in (kept, mean, signal))
+    assert np.median(np.abs(kept[0, 1])) < 0.8
+    # The result has the phase of each antenna and hand only
+    ratio = mean / kept / signal
+    closure = (
+        ratio
+        * np.conj(ratio[:, :, :, :1])
+        * np.conj(ratio[:, :, :1] * np.conj(ratio[:, :, :1, :1]))
+    )
+    np.testing.assert_allclose(np.abs(ratio), 1, atol=2e-3)
+    np.testing.assert_allclose(closure, 1, atol=5e-3)
+
+
+def test_faulty_integrations():
+    time = np.repeat(np.arange(20), 6)
+    size = np.tile([1.0, 0.9, 0.1, 0.0, 0.2, 0.8], 20)
+    size[6 * 7 + 2] = 1.6
+    np.testing.assert_array_equal(find_faulty_integrations(time, size), time == 7)
+
+
+@pytest.mark.parametrize(
+    "exposures, expected",
+    [({1: 15.1, 2: 0.096}, ([2], [1])), ({1: 0.48, 2: 0.48}, ([1], []))],
+)
+def test_fast_windows_are_used_for_the_maps(exposures, expected):
+    class Metadata:
+        def scansforintent(self, _):
+            return [2]
+
+        def spwsforscan(self, _):
+            return [0, 1, 2]
+
+        def almaspws(self, tdm=False, fdm=False, chavg=False):
+            return [1, 7] if tdm and fdm else [2] if chavg else []
+
+        def exposuretime(self, _, spw):
+            return {"value": exposures[spw]}
+
+    assert find_map_windows(Metadata()) == expected
+
+
+def test_gain_amplitudes_are_the_mean_of_each_scan(tmp_path, monkeypatch):
+    from casatasks import gaincal
+
+    monkeypatch.chdir(tmp_path)
+    _simulate("raw.ms")
+    gaincal(
+        vis="raw.ms",
+        caltable="gain",
+        solint="int",
+        refant="0",
+        smodel=[1, 0, 0, 0],
+    )
+    table = casatools.table()
+    gains = []
+    for _ in range(2):
+        table.open("gain")
+        gains.append(table.getcol("CPARAM")[:, 0])
+        scan, antenna = table.getcol("SCAN_NUMBER"), table.getcol("ANTENNA1")
+        table.close()
+        average_gain_amplitudes("gain")
+    before, after = gains
+    np.testing.assert_allclose(np.angle(after / before), 0, atol=1e-5)
+    for i_scan, i_antenna in np.unique([scan, antenna], axis=1).T:
+        rows = (scan == i_scan) & (antenna == i_antenna)
+        mean = np.abs(before[:, rows]).mean(axis=1, keepdims=True)
+        np.testing.assert_allclose(
+            np.abs(after[:, rows]), np.broadcast_to(mean, (2, rows.sum())), rtol=1e-5
+        )
 
 
 def test_asdm_of_alma(tmp_path):

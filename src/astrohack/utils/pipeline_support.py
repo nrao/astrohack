@@ -852,7 +852,7 @@ def fetch_ms_metadata_for_holography(param_dict, pipeline_type):
 
     fchan = param_dict["quack_nchan"]
     quacked_spws = {
-        i_spw: f"{i_spw}:{fchan}~{nchan - fchan}"
+        i_spw: f"{i_spw}:{fchan}~{nchan - fchan}" if nchan > 1 else str(i_spw)
         for i_spw, nchan in zip(mapping_spw_list, mapping_spw_nchan, strict=True)
     }
     param_dict["quacked_spw_selection"] = ",".join(quacked_spws.values())

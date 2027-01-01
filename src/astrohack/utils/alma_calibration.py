@@ -42,6 +42,9 @@ DELAY_STEP = 2**-15
 # Largest visibility of an integration over its median in time. More is a fault of the correlator
 MAX_AMPLITUDE_RATIO = 1.5
 
+# Antennas with a smaller part of the median gain do not observe the source
+MIN_RELATIVE_GAIN = 0.1
+
 # Two samples of the water vapour radiometers, to fill the flagged ones
 WVR_SMOOTHING = "3s"
 
@@ -119,6 +122,12 @@ def _import_execution(asdm_name, ms_name, quack_nchan, msger):
         },
         msger,
     )
+    repaired = repair_receptor_angles(raw_name)
+    if repaired:
+        msger.one_liner(
+            f"{asdm_name}: receptor angles that are not 90 degrees apart, replaced by those of the other antennas: "
+            + ", ".join(repaired)
+        )
     msmd = casatools.msmetadata()
     msmd.open(raw_name)
     windows, channel_windows = find_map_windows(msmd)
@@ -154,6 +163,41 @@ def _import_execution(asdm_name, ms_name, quack_nchan, msger):
         msger,
     )
     shutil.rmtree(raw_name)
+
+
+def repair_receptor_angles(ms_name):
+    """Replace the angles of receptors that are not 90 degrees apart by those of the other antennas in the same window
+
+    Some antennas have 0 and 90 radians in the ASDM, for example PM01 in 2013 and most CM antennas in 2015.
+
+    Args:
+        ms_name (str): measurement set of one execution
+
+    Returns:
+        list: names of the antennas with new angles
+    """
+    import casatools
+
+    table = casatools.table()
+    table.open(f"{ms_name}/ANTENNA")
+    names = table.getcol("NAME")
+    table.close()
+    table.open(f"{ms_name}/FEED", nomodify=False)
+    angle, antenna, window = (
+        table.getcol(name)
+        for name in ("RECEPTOR_ANGLE", "ANTENNA_ID", "SPECTRAL_WINDOW_ID")
+    )
+    good = np.abs(np.cos(angle[1] - angle[0])) < 0.01
+    repaired = []
+    for row in np.flatnonzero(~good):
+        others = good & (window == window[row])
+        if others.any():
+            angle[:, row] = np.median(angle[:, others], axis=1)
+            repaired.append(str(names[antenna[row]]))
+    if repaired:
+        table.putcol("RECEPTOR_ANGLE", angle)
+    table.close()
+    return sorted(set(repaired))
 
 
 def find_map_windows(msmd):
@@ -264,7 +308,7 @@ def find_channel_response(vis):
 
     Returns:
         numpy.ndarray: gains [2, chan, antenna], with a sum with the phase 0 and a sum of squares of 1, not finite for an
-        antenna without data
+        antenna without data or without signal
     """
     n_chan, n_ant = vis.shape[2:4]
     diagonal = np.arange(n_ant)
@@ -272,12 +316,13 @@ def find_channel_response(vis):
     level = np.sqrt(np.abs(parallel[..., diagonal, diagonal]))
     parallel = parallel + np.conj(np.swapaxes(parallel, -1, -2))
     parallel[..., diagonal, diagonal] = 0
-    has_data = (parallel != 0).sum(axis=-1).min(axis=(0, 1))
-    reference = np.argmax(has_data)
+    reference = np.argmax(np.abs(parallel).sum(axis=(0, 1, 2)))
     gain = np.array(
         [[_solve_gains(chan, reference) for chan in hand] for hand in parallel]
     )
-    gain[..., has_data == 0] = np.nan
+    strength = np.sqrt(np.mean(np.abs(gain) ** 2, axis=1)).min(axis=0)
+    on_source = strength > MIN_RELATIVE_GAIN * np.median(strength[strength > 0])
+    gain[:, :, ~on_source] = 0
 
     first, second = np.nonzero(
         (vis[[0, 1], [1, 0]] != 0).all(axis=(0, 1)) & ~np.eye(n_ant, dtype=bool)
@@ -285,10 +330,10 @@ def find_channel_response(vis):
     cross = np.concatenate(
         [
             vis[0, 1][:, first, second]
-            / (gain[0][:, first] * gain[1][:, second].conj()),
+            * (gain[0][:, first].conj() * gain[1][:, second]),
             np.conj(
                 vis[1, 0][:, first, second]
-                / (gain[1][:, first] * gain[0][:, second].conj())
+                * (gain[1][:, first].conj() * gain[0][:, second])
             ),
         ],
         axis=1,
@@ -298,7 +343,7 @@ def find_channel_response(vis):
     gain[0] *= np.exp(2j * np.pi * np.argmax(power) * DELAY_STEP * np.arange(n_chan))[
         :, None
     ]
-    response = gain * level
+    response = np.where(on_source, gain * level, np.nan)
     total = response.sum(axis=1, keepdims=True)
     size = np.sqrt(np.sum(np.abs(response) ** 2, axis=1, keepdims=True))
     with np.errstate(invalid="ignore"):
@@ -318,7 +363,8 @@ def _solve_gains(vis, reference, n_iterations=100):
 
 def mark_crossings(ms_name, max_offset):
     """Give the integrations of a star map in which all antennas point at the source the intent of a boresight dwell. An
-    antenna that never points at the source does not count
+    antenna that never points at the source does not count. The command can be missing and zero, for example in the first
+    second of a map, so most of the moving antennas must also have measured positions near the source
 
     Args:
         ms_name (str): measurement set of one execution
@@ -342,17 +388,27 @@ def mark_crossings(ms_name, max_offset):
 
     table.open(f"{ms_name}/POINTING")
     antenna, pointing_time = table.getcol("ANTENNA_ID"), table.getcol("TIME")
-    offset = table.getcol("POINTING_OFFSET")[:, 0]
+    command = table.getcol("POINTING_OFFSET")[:, 0]
+    direction, target = (table.getcol(name)[:, 0] for name in ("DIRECTION", "TARGET"))
     table.close()
-    distance = np.zeros(times.size)
+    measured = np.angle(np.exp(1j * (direction - target)))
+    measured[0] *= np.cos(direction[1])
+    distance, moving = np.zeros(times.size), []
     for i_antenna in np.unique(antenna):
         rows = np.flatnonzero(antenna == i_antenna)
         rows = rows[np.argsort(pointing_time[rows])]
-        x, y = (np.interp(times, pointing_time[rows], part[rows]) for part in offset)
-        from_source = np.hypot(x, y)
-        if from_source.min() < max_offset:
-            distance = np.maximum(distance, from_source)
-    is_crossing = (distance < max_offset)[index]
+        commanded, real = (
+            np.hypot(*(np.interp(times, pointing_time[rows], x[rows]) for x in offset))
+            for offset in (command, measured)
+        )
+        if commanded.min() < max_offset:
+            distance = np.maximum(distance, commanded)
+            if commanded.max() > max_offset:
+                moving.append(real)
+    is_crossing = distance < max_offset
+    if moving:
+        is_crossing &= np.median(moving, axis=0) < 2 * max_offset
+    is_crossing = is_crossing[index]
 
     table.open(f"{ms_name}/STATE", nomodify=False)
     for i_state in map_states:
@@ -416,7 +472,7 @@ def find_radiometer_scale(raw_name, caltable, window):
         window (int): spectral window to use
 
     Returns:
-        float: the factor, one if there are less than three dwells
+        float: the factor, one if there are less than three dwells with solutions
     """
     import casatools
 
@@ -470,12 +526,16 @@ def find_radiometer_scale(raw_name, caltable, window):
         np.add.at(mean_gain[i_dwell], cal_antenna[used], gain[used])
 
     def change(phasor):
-        return np.angle(phasor[1:-1] ** 2 * np.conj(phasor[:-2] * phasor[2:]))
+        """Second difference of the phase, not finite if one of the three dwells has no data"""
+        product = phasor[1:-1] ** 2 * np.conj(phasor[:-2] * phasor[2:])
+        return np.where(product == 0, np.nan, np.angle(product))
 
     observed = change(mean_vis)
     expected = change(mean_gain[:, :, None] * np.conj(mean_gain[:, None, :]))
     expected = np.broadcast_to(expected[..., None], observed.shape)
-    used = (observed != 0) & (expected != 0)
+    used = np.isfinite(observed) & np.isfinite(expected)
+    if not used.any():
+        return 1.0
     observed, expected = observed[used], expected[used]
     scale = 1.0
     for _ in range(5):
@@ -734,12 +794,13 @@ def _choose_reference_antennas(ms_name):
 
 def _mean_stokes(estimate):
     """Mean over the windows of the source polarization from polfromgain"""
-    if not estimate:
+    mean = next(iter(estimate.values()), {}).get("SpwAve")
+    if mean is None:
         raise RuntimeError(
             "The gains do not give the polarization of the source. The executions need a range of the parallactic angle of "
             f"{MIN_PARALLACTIC_RANGE:.0f} degrees"
         )
-    return [float(part) for part in next(iter(estimate.values()))["SpwAve"]]
+    return [float(part) for part in mean]
 
 
 def _read_source_polarization(cross_phase_cal):

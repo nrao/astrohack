@@ -277,8 +277,9 @@ than 0.15 wavelengths per diameter from the source take the place of a dwell. Th
 amplitudes over the map. If the correlator has written each window two times, as 64 slow channels and as a fast mean over the
 channels, the pipeline uses the fast data. The mean is made before any calibration, so a delay between X and Y makes XY and
 YX weaker, by up to 20 % at 1.8 GHz. The pipeline finds the loss of each baseline from the slow channels of the scan before
-the map and corrects it, and it flags integrations with a fault of the correlator. The pointing includes the errors of the
-encoders. A star map reaches further from the centre of the beam and supports a higher radial order:
+the map and corrects it, and it flags integrations with a fault of the correlator. Some ASDMs have wrong receptor angles for
+a part of the antennas, which get the angles of the other antennas. The pointing includes the errors of the encoders. A star
+map reaches further from the centre of the beam and supports a higher radial order:
 
 .. code-block::
 

@@ -29,8 +29,8 @@ METHOD = (
     "Weighted linear least squares fit to the raw samples of the holography, without a grid, with the exact transform "
     "of each term on the disc of radius dish_diameter / 2 at the wavelength of each group of channels, averaged over "
     "the motion of the beam during each time sample. The frequency is "
-    "the weighted mean of the data. Each antenna has one pointing offset for all windows, which puts the mean of the "
-    "centres of the parallel hands at l = m = 0. "
+    "the weighted mean of the data. Each map of an antenna has one pointing offset for all windows, which puts the mean "
+    "of the centres of the parallel hands at l = m = 0. "
     "Then C_j := (pi C_0)^-1 C_j."
 )
 ORDER_RULE = (
@@ -60,7 +60,7 @@ def process_beam_model_chunk(beam_model_params):
         beam_model_params: Parameter dictionary of the chunk
 
     Returns:
-        Dictionary with the name of the antenna, its pointing offset, the radius of its samples and the frequency and
+        Dictionary with the name of the antenna, the pointing offset of each map, the radius of its samples and the frequency and
         normal equations of each frequency row, or None if no DDI has usable data
     """
     ant_key = beam_model_params["this_ant"]
@@ -80,19 +80,35 @@ def process_beam_model_chunk(beam_model_params):
     ]
     telescope = get_proper_telescope(general["telescope name"], general["antenna name"])
     diameter = telescope.diameter
-    windows = {
-        key: _read_window(ant_xdt[key], beam_model_params["chan_group"])
-        for key in ddi_keys
-    }
+    chan_group = beam_model_params["chan_group"]
     order = beam_model_params["max_radial_order"]
-    centre = _find_centre(windows.values(), diameter, order, max_condition)
-    if centre is None:
-        logger.warning(
-            f"{create_dataset_label(ant_key, None)} has no usable beam, skipping it"
+    centres = {}
+    for map_key in sorted({name for key in ddi_keys for name in ant_xdt[key].children}):
+        centre = _find_centre(
+            [
+                _read_window(ant_xdt[key], chan_group, {map_key: 0.0})
+                for key in ddi_keys
+                if map_key in ant_xdt[key].children
+            ],
+            diameter,
+            order,
+            max_condition,
         )
+        if centre is None:
+            logger.warning(
+                f"{create_dataset_label(ant_key, None)} has no usable beam in {map_key}, skipping it"
+            )
+        else:
+            centres[map_key] = centre
+    windows = {
+        key: _read_window(ant_xdt[key], chan_group, centres)
+        for key in ddi_keys
+        if centres.keys() & ant_xdt[key].children.keys()
+    }
+    if len(windows) == 0:
         return None
 
-    lm = np.concatenate([window["lm"] for window in windows.values()]) - centre
+    lm = np.concatenate([window["lm"] for window in windows.values()])
     low, high = np.percentile(lm, [1, 99], axis=0)
     return {
         "antenna": general["antenna name"],
@@ -103,14 +119,14 @@ def process_beam_model_chunk(beam_model_params):
         "elevation": general["az el info"]["center"][1],
         "diameter": diameter,
         "pol": next(iter(windows.values()))["pol"],
-        "centre": centre,
+        "centres": list(centres.values()),
         "radius": float(min(*-low, *high)),
         "row width": beam_model_params["row_width"]
         or max(window["width"] for window in windows.values()),
         "fits": {
             (key, i_row): (
                 _mean_frequency(row["freq"], row["weight"]),
-                _normal_equations(row, centre, diameter, order),
+                _normal_equations(row, np.zeros(2), diameter, order),
             )
             for key, window in windows.items()
             for i_row, row in _frequency_rows(window, beam_model_params["row_width"])
@@ -118,10 +134,14 @@ def process_beam_model_chunk(beam_model_params):
     }
 
 
-def _read_window(ddi_xdt, chan_group):
-    """Samples of all maps of one DDI, averaged over groups of channels"""
+def _read_window(ddi_xdt, chan_group, centres=None):
+    """Samples of the maps of one DDI, averaged over groups of channels. With centres, the pointing offset of each map, the
+    maps without one are left out"""
+    if centres is None:
+        centres = dict.fromkeys(ddi_xdt.children, 0.0)
     lm, motion, vis, weight, chan_weight = [], [], [], [], 0.0
-    for map_xdt in ddi_xdt.children.values():
+    for map_key in sorted(centres.keys() & ddi_xdt.children.keys()):
+        map_xdt = ddi_xdt[map_key]
         pol = (
             ["RR", "RL", "LR", "LL"]
             if "RR" in map_xdt.pol.values
@@ -135,7 +155,7 @@ def _read_window(ddi_xdt, chan_group):
         first = np.arange(0, map_weight.shape[1], chan_group)
         group_weight = np.add.reduceat(map_weight, first, axis=1)
         group_vis = np.add.reduceat(map_weight * map_vis, first, axis=1)
-        lm.append(map_xds.DIRECTIONAL_COSINES.values)
+        lm.append(map_xds.DIRECTIONAL_COSINES.values - centres[map_key])
         motion.append(
             map_xds.BEAM_MOTION.values
             if "BEAM_MOTION" in map_xds
@@ -201,7 +221,7 @@ def _normal_equations(window, centre, diameter, order):
 
 
 def _find_centre(windows, diameter, max_order, max_condition, max_iterations=10):
-    """Pointing offset of an antenna in radians: the median over its DDIs of the mean centre of the parallel hands"""
+    """Pointing offset of a map in radians: the median over its DDIs of the mean centre of the parallel hands"""
     centre = np.zeros(2)
     for _ in range(max_iterations):
         steps = []
@@ -488,7 +508,7 @@ def _create_dataset(
                 "start_time_mjd": float(fits[0]["start time"]),
                 "elevation_deg": float(np.degrees(fits[0]["elevation"])),
                 "pointing_offset_arcmin": {
-                    fit["antenna"]: np.degrees(60 * fit["centre"]).tolist()
+                    fit["antenna"]: np.degrees(60 * np.array(fit["centres"])).tolist()
                     for fit in fits
                 },
             }

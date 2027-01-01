@@ -139,7 +139,7 @@ def test_beam_model_returns_the_input_beam(tmp_path):
     centres = provenance["holographies"][0]["pointing_offset_arcmin"]
     for ant, offset in OFFSETS.items():
         found = np.radians(np.array(centres[ant.removeprefix("ant_")]) / 60)
-        np.testing.assert_allclose(found, offset, atol=1.0e-5)
+        np.testing.assert_allclose(found, [offset], atol=1.0e-5)
 
     with pytest.raises(ValueError, match="already has"):
         beam_model(
@@ -156,6 +156,40 @@ def test_beam_model_returns_the_input_beam(tmp_path):
     )
     assert len(both.children) == 4
     assert both.attrs["default_node"] == "evla_s_holography_2015_mean"
+
+
+def test_pointing_offset_of_each_map(tmp_path, monkeypatch):
+    beam, offsets, nodes = (
+        _true_beam(),
+        {"ant_ea01": [[6.0e-4, 0], [-9.0e-4, 3.0e-4]]},
+        {},
+    )
+    for i_map in range(2):
+        path = str(tmp_path / f"map_{i_map}.holog.zarr")
+        with monkeypatch.context() as patch:
+            patch.setitem(
+                globals(), "OFFSETS", {"ant_ea01": offsets["ant_ea01"][i_map]}
+            )
+            _write_holog(path, beam, noise=1.0e-5, reach=0.022)
+        holog_xdt = xr.open_datatree(path, engine="zarr").load()
+        for ddi in FREQUENCIES:
+            nodes[f"/ant_ea01/{ddi}/map_{i_map}"] = holog_xdt[
+                f"ant_ea01/{ddi}/map_0"
+            ].to_dataset()
+    both = xr.DataTree.from_dict(nodes)
+    both.attrs = holog_xdt.attrs
+    holog = str(tmp_path / "both.holog.zarr")
+    both.to_zarr(holog, zarr_format=3)
+
+    model_xds = beam_model(holog, max_radial_order=ORDER, label="maps")[
+        "evla_holography_maps_mean"
+    ].dataset
+    assert max(_beam_error(model_xds, beam, i) for i in range(2)) < 3.0e-4
+    provenance = model_xds.attrs["provenance"]
+    found = provenance["holographies"][0]["pointing_offset_arcmin"]["ea01"]
+    np.testing.assert_allclose(
+        np.radians(np.array(found) / 60), offsets["ant_ea01"], atol=1.0e-6
+    )
 
 
 def test_motion_during_the_samples(tmp_path):
@@ -316,7 +350,7 @@ def test_mean_of_two_holographies(tmp_path, monkeypatch):
     offsets = [h["pointing_offset_arcmin"]["ea01"] for h in provenance["holographies"]]
     np.testing.assert_allclose(
         np.radians(np.array(offsets) / 60),
-        [[2.0e-4, -1.0e-4], [-3.0e-4, 1.0e-4]],
+        [[[2.0e-4, -1.0e-4]], [[-3.0e-4, 1.0e-4]]],
         atol=1.0e-5,
     )
 
